@@ -95,7 +95,7 @@ function escapeHtml(raw: string): string {
 
 function defaultMeetingTitle(): string {
   const now = new Date();
-  return `腾讯会议纪要_${now.getMonth() + 1}月${now.getDate()}日_${String(
+  return `会议纪要_${now.getMonth() + 1}月${now.getDate()}日_${String(
     now.getHours()
   ).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
 }
@@ -760,7 +760,7 @@ async function startRecording(): Promise<void> {
       updateRecordingUiState(true, false);
       updateTencentMeetingUi(currentTmState, ($("autoRecordChk") as HTMLInputElement).checked);
       startNativeLivePolling(res.sessionId);
-      setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 腾讯会议系统音，零录屏）...", "success");
+      setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 会议系统音频，零录屏）...", "success");
     } catch (err) {
       updateRecordingUiState(false, false);
       setStatus(
@@ -820,7 +820,7 @@ async function startRecording(): Promise<void> {
     await nextRecorder.start();
     recorder = nextRecorder;
     updateRecordingUiState(true, false);
-    setStatus("🔴 正在双轨录制中（左声道=我，右声道=腾讯会议系统音）...", "success");
+    setStatus("🔴 正在双轨录制中（左声道=我，右声道=远端会议系统音）...", "success");
   } catch (err) {
     updateRecordingUiState(false, false);
     if (err instanceof MissingSystemAudioError) {
@@ -919,7 +919,7 @@ async function openHistoryModal(): Promise<void> {
       row.className = "list-row";
       const trackLabel =
         rec.hasMic && rec.hasRemote
-          ? "双轨（我 + 腾讯会议）"
+          ? "双轨（我 + 远端会议）"
           : rec.hasMic
           ? "仅麦克风"
           : "仅系统音频";
@@ -1315,7 +1315,7 @@ async function initStudio(): Promise<void> {
     $("tencentMeetingPill").classList.remove("hidden");
     $("autoRecordWrap").classList.remove("hidden");
     $("guideNote").innerHTML =
-      "💡 <strong>本机原生纯音频直录已启用：</strong>直接点「● 开始双轨录音」或屏幕右上角菜单栏 <strong>🎙️ 纪要</strong> 即可开录——<strong>零选屏幕弹窗、绝不录画面</strong>，戴耳机 / AirPods 或外放均可录清「我 + 腾讯会议所有人」。";
+      "💡 <strong>本机原生纯音频直录已启用：</strong>直接点「● 开始双轨录音」或屏幕右上角菜单栏 <strong>🎙️ 纪要</strong> 即可开录——<strong>零选屏幕弹窗、绝不录画面</strong>，通吃腾讯会议 / 飞书 / 钉钉 / Zoom / Meet / Teams 等任意会议应用，戴耳机或外放均可录清全员。";
 
     const handleNativeEvent = async (evt: NativePushEvent) => {
       if (evt.type === "recorder_state") {
@@ -1349,7 +1349,7 @@ async function initStudio(): Promise<void> {
         updateRecordingUiState(true, false);
         updateTencentMeetingUi(currentTmState, ($("autoRecordChk") as HTMLInputElement).checked);
         startNativeLivePolling(evt.sessionId);
-        setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 腾讯会议系统音，零录屏）...", "success");
+        setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 会议系统音频，零录屏）...", "success");
         return;
       }
       if (evt.type === "recording_stopped") {

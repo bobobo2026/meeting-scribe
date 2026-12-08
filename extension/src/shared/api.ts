@@ -374,7 +374,7 @@ async function processViaCloudDirect(
       const segs = await callCloudAsrOnWav(
         c.wavBlob,
         c.offsetSec,
-        "腾讯会议参会人",
+        "远端参会人",
         "remote",
         input.settings
       );

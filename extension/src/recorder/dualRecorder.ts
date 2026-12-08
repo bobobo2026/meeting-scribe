@@ -3,7 +3,7 @@ import type { CaptureMode } from "../shared/types";
 export class MissingSystemAudioError extends Error {
   constructor() {
     super(
-      "未获取到腾讯会议/系统音频轨道！请在浏览器弹窗底部务必勾选「同时共享系统音频 / Share system audio」（选腾讯会议网页标签页时请勾选「同时共享标签页音频」）。"
+      "未获取到会议/系统音频轨道！请在浏览器共享弹窗底部务必勾选「同时共享系统音频 / Share system audio」（录网页版会议标签页时请勾选「同时共享标签页音频」）。"
     );
     this.name = "MissingSystemAudioError";
   }

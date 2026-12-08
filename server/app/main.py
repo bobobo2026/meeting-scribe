@@ -40,7 +40,7 @@ from .transcriber import (
     transcribe_track_remote,
 )
 
-app = FastAPI(title="腾讯会议纪要助手 - 本地语音转写与分析引擎", version="0.1.0")
+app = FastAPI(title="Meeting Scribe - 本地语音转写与声纹纪要引擎", version="0.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -137,7 +137,7 @@ def _resolve_session_dir(session_id: str) -> Path:
 
 
 class ReanalyzeRequest(BaseModel):
-    title: str = "腾讯会议纪要"
+    title: str = "会议纪要"
     duration: float = 0.0
     segments: list[dict[str, Any]] = Field(default_factory=list)
     llmConfig: dict[str, str] | None = None
@@ -150,7 +150,7 @@ class VoiceprintUpsertRequest(BaseModel):
 
 class ProcessNativeRequest(BaseModel):
     sessionId: str
-    title: str = "腾讯会议纪要"
+    title: str = "会议纪要"
     mode: str = "dual"
     language: str = "zh"
     expectedSpeakers: int | None = None
@@ -276,7 +276,7 @@ async def transcribe_live(
         await asyncio.to_thread(convert_to_wav16k_mono, raw_path, wav_path)
         segs = await asyncio.to_thread(transcribe_track_local, wav_path, language=language)
 
-    speaker = "我" if source == "mic" else "腾讯会议参会人"
+    speaker = "我" if source == "mic" else "远端参会人"
     items = [
         {
             "id": f"live-{uuid.uuid4().hex[:6]}",
@@ -330,7 +330,7 @@ async def transcribe_live_native(payload: LiveNativeRequest) -> dict[str, Any]:
         tmp_wav = write_wav_float32(Path(tmpdir) / "slice.wav", samples, sr=SAMPLE_RATE)
         segs = await asyncio.to_thread(transcribe_track_local, tmp_wav, language=payload.language)
 
-    speaker = "我" if payload.source == "mic" else "腾讯会议参会人"
+    speaker = "我" if payload.source == "mic" else "远端参会人"
     items = [
         {
             "id": f"live-{uuid.uuid4().hex[:6]}",
@@ -497,7 +497,7 @@ async def _run_wav_tracks_pipeline(
             await _run_asr(
                 remote_wav,
                 stage="transcribing_remote",
-                stage_label="正在转写「腾讯会议」（系统音频）",
+                stage_label="正在转写远端会议音频（系统声道）",
                 pct_start=remote_pct_start,
                 pct_end=82,
                 base_segments_count=len(mic_segments),
@@ -586,7 +586,7 @@ async def _run_wav_tracks_pipeline(
 
 @app.post("/api/meetings/process")
 async def process_meeting(
-    title: str = Form("腾讯会议纪要"),
+    title: str = Form("会议纪要"),
     mode: str = Form("dual"),
     language: str = Form("zh"),
     expected_speakers: int | None = Form(None),
@@ -839,7 +839,7 @@ async def _execute_upload_job(
 
 @app.post("/api/meetings/process/start")
 async def start_process_meeting(
-    title: str = Form("腾讯会议纪要"),
+    title: str = Form("会议纪要"),
     mode: str = Form("dual"),
     language: str = Form("zh"),
     expected_speakers: int | None = Form(None),
@@ -989,7 +989,7 @@ async def list_native_recordings() -> dict[str, Any]:
         m = re.match(r"^rec_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", d.name)
         if m:
             _, mo, da, hh, mi, _ = m.groups()
-            suggested_title = f"腾讯会议纪要_{int(mo)}月{int(da)}日_{hh}{mi}"
+            suggested_title = f"会议纪要_{int(mo)}月{int(da)}日_{hh}{mi}"
             time_str = f"{m.group(1)}-{mo}-{da} {hh}:{mi}"
         else:
             suggested_title = d.name

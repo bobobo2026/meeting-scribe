@@ -8,7 +8,7 @@ async function initPopup() {
   const btnTab = document.getElementById("btnTab")!;
 
   const now = new Date();
-  const defaultTitle = `腾讯会议纪要_${now.getMonth() + 1}月${now.getDate()}日_${String(
+  const defaultTitle = `会议纪要_${now.getMonth() + 1}月${now.getDate()}日_${String(
     now.getHours()
   ).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
   titleInput.value = defaultTitle;

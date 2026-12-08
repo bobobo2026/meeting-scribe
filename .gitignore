@@ -1,13 +1,52 @@
+# Dependencies & Virtual Environments
 node_modules/
-extension/dist/
+.venv/
 server/.venv/
+
+# Python caches & packaging artifacts
+__pycache__/
 server/__pycache__/
 server/**/__pycache__/
+.pytest_cache/
 server/.pytest_cache/
+*.egg-info/
 server/*.egg-info/
-server/data/voiceprints.json
-macos/build/
 *.pyc
+
+# Build outputs & release archives
+extension/dist/
+macos/build/
+release/
+*.zip
+*.dmg
+*.app/
+
+# Secrets & local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Private local voiceprint database & recordings
+server/data/voiceprints.json
+server/data/*.json
+server/data/*.db
+server/data/*.sqlite*
+recordings/
+*.webm
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.aac
+*.aiff
+
+# OS, IDE & temporary files
 .DS_Store
+.idea/
+.vscode/
 .tmp/
+tmp/
 *.log

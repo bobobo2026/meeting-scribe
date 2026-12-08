@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>腾讯会议纪要助手 - 双轨录音与逐字稿工作台</title>
+    <title>Meeting Scribe - 全平台双轨会议录音与 AI 声纹纪要工作台</title>
     <link rel="stylesheet" href="./src/studio/studio.css" />
   </head>
   <body>
@@ -12,8 +12,8 @@
         <div class="brand-group">
           <div class="brand-badge">🎙️</div>
           <div>
-            <div class="brand-title">腾讯会议纪要助手</div>
-            <div class="brand-sub">双轨全量录音 · 声纹分离认人 · 智能纪要分析 · 逐字稿导出</div>
+            <div class="brand-title">Meeting Scribe 会议纪要助手</div>
+            <div class="brand-sub">支持腾讯会议 / 飞书 / 钉钉 / Zoom / Meet / Teams 及线下会议 · 双轨录音 · 声纹认人 · 纪要导出</div>
           </div>
         </div>
         <div class="topbar-actions">
@@ -55,7 +55,7 @@
             <div class="input-group">
               <label for="captureMode">采集模式</label>
               <select id="captureMode">
-                <option value="dual">双轨全量（我的麦 + 腾讯会议系统声）</option>
+                <option value="dual">双轨全量（我的麦 + 会议/系统音频）</option>
                 <option value="system_only">仅录系统/会议音频</option>
                 <option value="mic_only">仅录麦克风（线下多人开会）</option>
               </select>
@@ -126,13 +126,13 @@
           </div>
           <div class="meter-item">
             <div class="meter-head">
-              <span>🔊 腾讯会议（系统音频）</span>
+              <span>🔊 远端会议（系统/网页音频）</span>
               <span id="remoteDbText" class="meter-tag">待机</span>
             </div>
             <div class="meter-track"><div id="remoteMeterFill" class="meter-fill remote"></div></div>
           </div>
           <div id="guideNote" class="guide-note">
-            💡 <strong>录腾讯会议桌面客户端：</strong>点「开始双轨录音」→ 选<strong>「整个屏幕」</strong>→ 务必勾选底部<strong>「同时共享系统音频」</strong>；若用腾讯会议网页版，可选对应标签页并勾选共享标签页音频。
+            💡 <strong>录桌面会议客户端（腾讯/飞书/钉钉/Zoom/Teams 等）：</strong>点「开始双轨录音」→ 选<strong>「整个屏幕」</strong>→ 务必勾选底部<strong>「同时共享系统音频」</strong>；若用<strong>网页版会议（Google Meet/飞书/Zoom 等）</strong>，直接选对应标签页并勾选共享标签页音频即可。
           </div>
         </div>
       </section>
@@ -223,7 +223,7 @@
           <button class="modal-close" data-close="voiceprintModal" type="button">✕</button>
         </div>
         <div class="modal-body">
-          <p class="modal-hint">在逐字稿中将「参会人 A」改名为同事姓名并勾选「记住声纹」后，下次哪怕是腾讯会议混音，本地引擎也会自动认出该同事。</p>
+          <p class="modal-hint">在逐字稿中将「参会人 A」改名为同事姓名并勾选「记住声纹」后，下次哪怕是多人远端会议混音，本地引擎也会自动认出该同事。</p>
           <div id="voiceprintList" class="list-body"></div>
         </div>
       </div>
