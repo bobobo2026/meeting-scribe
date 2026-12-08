@@ -1,0 +1,13 @@
+node_modules/
+extension/dist/
+server/.venv/
+server/__pycache__/
+server/**/__pycache__/
+server/.pytest_cache/
+server/*.egg-info/
+server/data/voiceprints.json
+macos/build/
+*.pyc
+.DS_Store
+.tmp/
+*.log

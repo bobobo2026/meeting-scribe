@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>腾讯会议纪要助手</title>
+    <link rel="stylesheet" href="./src/popup/popup.css" />
+  </head>
+  <body>
+    <div class="popup-shell">
+      <div class="brand">
+        <div class="logo-dot"></div>
+        <div>
+          <h1>腾讯会议纪要助手</h1>
+          <p id="engineStatus" class="status-line">正在检测本地转写引擎...</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <label class="field-label" for="quickTitle">会议主题</label>
+        <input id="quickTitle" type="text" placeholder="例如：产品周会 / 客户需求同步" />
+
+        <div class="btn-stack">
+          <button id="btnWindow" class="primary-btn" type="button">
+            🎙️ 打开独立录音工作台（推荐）
+          </button>
+          <button id="btnTab" class="secondary-btn" type="button">
+            📑 在浏览器新标签页打开
+          </button>
+        </div>
+      </div>
+
+      <div class="tips">
+        <strong>如何录到“我”+“腾讯会议”所有人？</strong>
+        <p>1. 点击上方打开工作台，点「开始双轨录音」。</p>
+        <p>2. 授权麦克风后，在共享弹窗选<strong>整个屏幕</strong>（或腾讯会议标签页）并务必勾选<strong>「同时共享系统音频」</strong>。</p>
+      </div>
+    </div>
+    <script type="module" src="./src/popup/popup.ts"></script>
+  </body>
+</html>
