@@ -1,28 +1,7 @@
 {
   "name": "meeting-scribe",
-  "version": "0.4.8",
+  "version": "0.1.0",
   "private": true,
-  "description": "Universal local-first AI meeting recorder, dual-track transcriber (Apple Silicon MLX Whisper + Windows/Linux Faster-Whisper), 192-dim CAM++ speaker diarization & voiceprint notes assistant (macOS CoreAudio + Windows WASAPI + Chrome MV3).",
-  "license": "MIT",
-  "homepage": "https://spacebit.cn/meeting-scribe/",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/bobobo2026/meeting-scribe.git"
-  },
-  "keywords": [
-    "meeting-notes",
-    "meeting-transcription",
-    "speaker-diarization",
-    "voiceprint",
-    "mlx-whisper",
-    "faster-whisper",
-    "apple-silicon",
-    "macos-app",
-    "windows-app",
-    "wasapi",
-    "chrome-extension",
-    "local-first"
-  ],
   "type": "module",
   "scripts": {
     "dev": "vite",

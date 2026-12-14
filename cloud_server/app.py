@@ -14,12 +14,14 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 # Ensure cloud server never recursively calls itself on LLM error
 os.environ["MEETING_SCRIBE_DISABLE_CLOUD_ANALYZE"] = "1"
 
 from analyzer import analyze_meeting, compute_speaker_stats, get_llm_config_status  # noqa: E402
+from telemetry import check_admin_token, telemetry_store  # noqa: E402
 
 app = FastAPI(title="Meeting Scribe Cloud Hub", version="0.4.0")
 
@@ -32,9 +34,12 @@ app.add_middleware(
 )
 
 RELEASES_DIR = Path(os.getenv("MEETING_SCRIBE_RELEASES_DIR", "/opt/meeting-scribe-cloud/releases"))
+ADMIN_DASHBOARD_HTML = Path(__file__).resolve().parent / "admin" / "telemetry.html"
 ACCESS_CODE = os.getenv("MEETING_SCRIBE_ACCESS_CODE", "").strip()
 RATE_LIMIT_PER_MIN = int(os.getenv("MEETING_SCRIBE_RATE_LIMIT_PER_MIN", "20"))
+TELEMETRY_RATE_LIMIT_PER_MIN = int(os.getenv("MEETING_SCRIBE_TELEMETRY_RATE_LIMIT_PER_MIN", "120"))
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
+_telemetry_rate_buckets: dict[str, list[float]] = defaultdict(list)
 
 
 def _client_ip(request: Request) -> str:
@@ -190,3 +195,95 @@ async def cloud_transcribe(
             segments.append({"start": 0.0, "end": 1.0, "text": full_text})
 
     return {"segments": segments, "provider": f"cloud-asr:{eff_model}"}
+
+
+# ==================== Privacy-First Product Telemetry ====================
+
+
+class TelemetryBatchRequest(BaseModel):
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _enforce_telemetry_rate_limit(request: Request) -> None:
+    ip = _client_ip(request)
+    now = time.monotonic()
+    bucket = [t for t in _telemetry_rate_buckets[ip] if now - t < 60.0]
+    if len(bucket) >= TELEMETRY_RATE_LIMIT_PER_MIN:
+        raise HTTPException(status_code=429, detail="telemetry rate limit exceeded")
+    bucket.append(now)
+    _telemetry_rate_buckets[ip] = bucket
+    if len(_telemetry_rate_buckets) > 1000:
+        stale = [k for k, v in _telemetry_rate_buckets.items() if not v or now - v[-1] > 120.0]
+        for k in stale:
+            _telemetry_rate_buckets.pop(k, None)
+
+
+def _require_telemetry_admin(request: Request) -> None:
+    auth = request.headers.get("authorization", "").strip()
+    token = ""
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+    if not token:
+        token = request.headers.get("x-admin-token", "").strip()
+    ok, status_code, detail = check_admin_token(token)
+    if not ok:
+        raise HTTPException(status_code=status_code, detail=detail)
+
+
+@app.post("/api/telemetry/events")
+async def ingest_telemetry_events(request: Request, payload: TelemetryBatchRequest) -> dict[str, Any]:
+    """Anonymous, strictly whitelisted product usage & quality event ingestion."""
+    _enforce_telemetry_rate_limit(request)
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > 65536:
+        raise HTTPException(status_code=413, detail="telemetry payload too large")
+    if len(payload.events) > 50:
+        raise HTTPException(status_code=400, detail="too many events in a single batch (max 50)")
+    accepted, dropped = telemetry_store.ingest_batch(payload.events)
+    return {"ok": True, "accepted": accepted, "dropped": dropped}
+
+
+@app.get("/api/telemetry/overview")
+async def telemetry_overview(
+    request: Request,
+    range: str = "7d",
+    include_dev: bool = False,
+) -> dict[str, Any]:
+    _require_telemetry_admin(request)
+    return telemetry_store.query_overview(range_key=range, include_dev=include_dev)
+
+
+@app.get("/api/telemetry/events")
+async def telemetry_events(
+    request: Request,
+    range: str = "7d",
+    include_dev: bool = False,
+    event_name: str = "",
+    limit: int = 100,
+) -> dict[str, Any]:
+    _require_telemetry_admin(request)
+    items = telemetry_store.query_events(
+        range_key=range,
+        include_dev=include_dev,
+        event_name=event_name,
+        limit=limit,
+    )
+    return {"events": items, "count": len(items)}
+
+
+@app.delete("/api/telemetry/dev-events")
+async def telemetry_purge_dev_events(request: Request) -> dict[str, Any]:
+    _require_telemetry_admin(request)
+    deleted = telemetry_store.purge_dev_events()
+    return {"ok": True, "deleted": deleted}
+
+
+@app.get("/admin/telemetry", response_class=HTMLResponse)
+@app.get("/admin/telemetry/", response_class=HTMLResponse)
+async def telemetry_admin_dashboard() -> HTMLResponse:
+    if not ADMIN_DASHBOARD_HTML.is_file():
+        raise HTTPException(status_code=404, detail="telemetry dashboard asset missing")
+    return HTMLResponse(
+        content=ADMIN_DASHBOARD_HTML.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )

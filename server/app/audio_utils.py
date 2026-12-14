@@ -317,6 +317,61 @@ def write_wav_float32(wav_path: str | Path, samples: np.ndarray, sr: int = SAMPL
     return out
 
 
+def normalize_low_gain_speech(
+    samples: np.ndarray,
+    sr: int = SAMPLE_RATE,
+    frame_ms: int = 30,
+) -> tuple[np.ndarray, float]:
+    """
+    Safely boost abnormally quiet but clean (high-SNR) speech tracks (e.g. low-gain Bluetooth HFP
+    or attenuated mic inputs at -30..-50 dB) so downstream VAD & Whisper decode them accurately.
+    Pure silence and flat noise floors (low SNR) are left completely untouched (gain = 1.0).
+    """
+    if samples.size == 0:
+        return samples, 1.0
+    peak = float(np.max(np.abs(samples)))
+    if peak <= 1e-5 or peak >= 0.28:
+        return samples, 1.0
+
+    frame_len = max(1, int(sr * frame_ms / 1000))
+    usable = (samples.size // frame_len) * frame_len
+    if usable < frame_len * 5:
+        return samples, 1.0
+
+    frames = samples[:usable].reshape(-1, frame_len)
+    frame_rms = np.sqrt(np.mean(frames**2, axis=1))
+    noise_floor = float(np.percentile(frame_rms, 25))
+    speech_rms = float(np.percentile(frame_rms, 99))
+    snr = speech_rms / max(noise_floor, 1e-6)
+
+    # Only boost when genuine speech stands well above the electronic noise floor
+    if speech_rms < 0.0008 or snr < 3.5:
+        return samples, 1.0
+
+    target_by_peak = 0.55 / peak
+    target_by_rms = 0.09 / speech_rms
+    gain = min(22.0, target_by_peak, target_by_rms)
+    if gain <= 1.35:
+        return samples, 1.0
+
+    boosted = np.clip(samples * gain, -1.0, 1.0).astype(np.float32)
+    return boosted, round(gain, 2)
+
+
+def _compute_adaptive_vad_threshold(
+    frame_rms: np.ndarray,
+    rms_threshold: float,
+) -> float:
+    noise_floor = min(float(np.percentile(frame_rms, 25)), rms_threshold)
+    speech_rms = float(np.percentile(frame_rms, 99))
+    snr = speech_rms / max(noise_floor, 1e-6)
+    # For clean low-gain mics (e.g. noise floor < -60 dB with >= 4x speech SNR), lower the floor
+    # so genuine quiet speech isn't dropped as silence while preserving strict noise rejection.
+    if noise_floor < 0.001 and speech_rms >= 0.0012 and snr >= 4.0:
+        return max(0.0010, noise_floor * 3.0)
+    return max(rms_threshold, noise_floor * 2.2)
+
+
 def detect_speech_activity(
     samples: np.ndarray,
     sr: int = SAMPLE_RATE,
@@ -332,8 +387,7 @@ def detect_speech_activity(
         return float(np.sqrt(np.mean(samples**2))) >= rms_threshold
     frames = samples[:usable].reshape(-1, frame_len)
     frame_rms = np.sqrt(np.mean(frames**2, axis=1))
-    noise_floor = min(float(np.percentile(frame_rms, 25)), 0.006)
-    adaptive_thresh = max(rms_threshold, noise_floor * 2.2)
+    adaptive_thresh = _compute_adaptive_vad_threshold(frame_rms, rms_threshold)
     active_mask = frame_rms >= adaptive_thresh
     active_frames = int(np.sum(active_mask))
     if active_frames < 5:
@@ -377,8 +431,7 @@ def extract_speech_regions(
 
     frames = samples[: n_frames * frame_len].reshape(-1, frame_len)
     frame_rms = np.sqrt(np.mean(frames**2, axis=1))
-    noise_floor = min(float(np.percentile(frame_rms, 25)), 0.006)
-    adaptive_thresh = max(rms_threshold, noise_floor * 2.2)
+    adaptive_thresh = _compute_adaptive_vad_threshold(frame_rms, rms_threshold)
     active = frame_rms >= adaptive_thresh
 
     frame_sec = frame_ms / 1000.0

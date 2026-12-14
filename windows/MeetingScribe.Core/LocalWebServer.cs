@@ -88,10 +88,21 @@ public sealed class LocalWebServer : IDisposable
         return list;
     }
 
-    public async Task SyncFromCloudAsync(string studioRemoteUrl, TimeSpan timeout)
+    public async Task<bool> SyncFromCloudAsync(string studioRemoteUrl, TimeSpan timeout)
     {
         try
         {
+            byte[]? previousHtml = null;
+            var prevRoot = GetActiveRootDir();
+            if (!string.IsNullOrEmpty(prevRoot))
+            {
+                var prevStudio = Path.Combine(prevRoot, "studio.html");
+                if (File.Exists(prevStudio))
+                {
+                    try { previousHtml = File.ReadAllBytes(prevStudio); } catch { }
+                }
+            }
+
             using var cts = new CancellationTokenSource(timeout);
             using var http = new HttpClient { Timeout = timeout };
             http.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue
@@ -104,8 +115,9 @@ public sealed class LocalWebServer : IDisposable
             var html = Encoding.UTF8.GetString(htmlBytes);
             if (!html.Contains("studio", StringComparison.OrdinalIgnoreCase))
             {
-                return;
+                return false;
             }
+            var htmlChanged = previousHtml == null || !htmlBytes.AsSpan().SequenceEqual(previousHtml);
 
             var remoteUri = new Uri(studioRemoteUrl);
             var baseUri = new Uri(remoteUri, ".");
@@ -138,7 +150,7 @@ public sealed class LocalWebServer : IDisposable
                     var data = await http.GetByteArrayAsync(assetUri, cts.Token).ConfigureAwait(false);
                     if (data.Length == 0)
                     {
-                        return;
+                        return false;
                     }
                     await File.WriteAllBytesAsync(destPath, data, cts.Token).ConfigureAwait(false);
                 }
@@ -167,6 +179,7 @@ public sealed class LocalWebServer : IDisposable
                     }
                 }
                 catch { }
+                return htmlChanged;
             }
             finally
             {
@@ -183,6 +196,7 @@ public sealed class LocalWebServer : IDisposable
         catch
         {
             // Keep existing cache or bundled fallback offline
+            return false;
         }
     }
 

@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 if CommandLine.arguments.contains("--self-test") {
-    let ok = runAudioSelfTest() && runUpdateSelfTest()
+    let ok = runAudioSelfTest() && runUpdateSelfTest() && runExportSelfTest()
     exit(ok ? 0 : 1)
 }
 

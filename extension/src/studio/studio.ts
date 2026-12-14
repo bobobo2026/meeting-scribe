@@ -2,19 +2,25 @@ import { DualTrackRecorder, MissingSystemAudioError } from "../recorder/dualReco
 import {
   getNativePlatform,
   isNativeMacApp,
+  nativeApplyStagedUpdate,
   nativeCheckForUpdates,
   nativeGetStatus,
   nativeInstallLocalEngine,
   nativeInstallUpdate,
+  nativeListAudioInputs,
   nativePauseRecording,
   nativeResumeRecording,
+  nativeRevealInFolder,
   nativeSaveFile,
+  nativeSetAudioInput,
   nativeSetAutoRecord,
+  nativeSetAutoUpdate,
   nativeSetProcessingProgress,
   nativeSetUpdateFeedUrl,
   nativeStartRecording,
   nativeStopRecording,
   onNativeEvent,
+  type NativeAudioInputsResult,
   type NativeLocalEngineState,
   type NativePushEvent,
   type NativeUpdateState,
@@ -32,6 +38,8 @@ import {
   fetchVoiceprints,
   finalizeLiveNativeMeeting,
   JobCancelledError,
+  localExportFile,
+  localRevealFile,
   pauseServerJob,
   processMeetingAudio,
   processNativeMeeting,
@@ -57,18 +65,30 @@ import {
   type RecordingDraft,
 } from "../shared/db";
 import {
+  blobToBase64,
   exportActionItemsForWechat,
   exportSummaryForWechat,
   exportToJson,
   exportToMarkdown,
   exportToSrt,
   exportToTxt,
+  extractFilenameFromPath,
+  extractFolderLabelFromPath,
   formatMmSs,
+  getRevealButtonLabel,
+  revealChromeDownload,
   sanitizeFilename,
+  triggerChromeExtensionDownload,
   triggerDownload,
+  type ExportPlatform,
 } from "../shared/exporters";
 import { computeSpeakerStats, renameSpeakerInSegments } from "../shared/merger";
 import { loadDetectedParticipants, loadSettings, saveSettings } from "../shared/storage";
+import {
+  classifySafeErrorCode,
+  telemetry,
+  type TelemetryPlatform,
+} from "../shared/telemetry";
 import type {
   AppSettings,
   CaptureMode,
@@ -107,6 +127,21 @@ let latestLocalEngineState: NativeLocalEngineState | null = null;
 let localEngineWakeGraceTimer: number | null = null;
 let localEngineWakeGraceExpired = false;
 let updateBannerDismissedVersion: string | null = null;
+let restartModalPromptedVersion: string | null = null;
+let pendingRestartPromptState: NativeUpdateState | null = null;
+let manualUpdateInFlight = false;
+let lastBootstrapErrorKey: string | null = null;
+let activeRecordTrigger: "manual" | "auto_tm" | "tray" | "menubar" | "quick_banner" = "manual";
+let activeRecordPeakMic = 0;
+let activeRecordPeakRemote = 0;
+let activeMicName = "";
+let activeMicIsVirtual = false;
+let activeMicMuted = false;
+let micAlertDismissedForSession = false;
+let lastAudioInputs: NativeAudioInputsResult | null = null;
+let lastPlaybackSeekSentAt = 0;
+let selectedFeedbackTags = new Set<string>();
+const submittedFeedbackMeetings = new Set<string>();
 let activeJobId: string | null = null;
 let activeJobPaused = false;
 let auditionCleanup: (() => void) | null = null;
@@ -180,6 +215,129 @@ function setStatus(message: string, kind: "info" | "error" | "success" = "info")
     el.classList.add("hidden");
     statusHideTimer = null;
   }, ttl);
+}
+
+let exportToastHideTimer: number | null = null;
+let exportToastActionHandler: (() => void) | null = null;
+let exportToastHovering = false;
+
+function hideExportToast(): void {
+  if (exportToastHideTimer !== null) {
+    window.clearTimeout(exportToastHideTimer);
+    exportToastHideTimer = null;
+  }
+  exportToastActionHandler = null;
+  const el = document.getElementById("exportToast");
+  if (el) el.classList.add("hidden");
+}
+
+function scheduleExportToastDismiss(ms: number): void {
+  if (exportToastHideTimer !== null) {
+    window.clearTimeout(exportToastHideTimer);
+    exportToastHideTimer = null;
+  }
+  exportToastHideTimer = window.setTimeout(() => {
+    if (!exportToastHovering) {
+      hideExportToast();
+    }
+  }, ms);
+}
+
+function currentExportPlatform(): ExportPlatform {
+  const p = getNativePlatform();
+  if (p === "darwin" || p === "win32") return p;
+  if (typeof chrome !== "undefined" && Boolean((chrome.runtime as { id?: string } | undefined)?.id)) {
+    return "chrome";
+  }
+  return "web";
+}
+
+function showExportToast(opts: {
+  kind: "success" | "info" | "error";
+  title: string;
+  detail: string;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs?: number;
+}): void {
+  // Prevent overlap with generic status banner
+  setStatus("");
+  const el = document.getElementById("exportToast");
+  const iconEl = document.getElementById("exportToastIcon");
+  const titleEl = document.getElementById("exportToastTitle");
+  const detailEl = document.getElementById("exportToastDetail");
+  const actionBtn = document.getElementById("btnExportToastAction") as HTMLButtonElement | null;
+  if (!el || !iconEl || !titleEl || !detailEl || !actionBtn) {
+    setStatus(`${opts.title} · ${opts.detail}`, opts.kind);
+    return;
+  }
+
+  const icons: Record<"success" | "info" | "error", string> = {
+    success:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+    info:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
+    error:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>',
+  };
+
+  iconEl.innerHTML = icons[opts.kind];
+  titleEl.textContent = opts.title;
+  titleEl.title = opts.title;
+  detailEl.textContent = opts.detail;
+  detailEl.title = opts.detail;
+
+  exportToastActionHandler = opts.onAction || null;
+  if (opts.actionLabel && opts.onAction) {
+    actionBtn.textContent = opts.actionLabel;
+    actionBtn.classList.remove("hidden");
+  } else {
+    actionBtn.classList.add("hidden");
+  }
+
+  el.className = `export-toast ${opts.kind}`;
+  scheduleExportToastDismiss(opts.durationMs ?? (opts.kind === "error" ? 8500 : 7500));
+}
+
+async function revealExportedTarget(target: { path?: string; chromeDownloadId?: number }): Promise<void> {
+  if (target.path) {
+    let unsupportedByOldShell = false;
+    if (isNativeMacApp()) {
+      try {
+        const res = await nativeRevealInFolder(target.path);
+        if (res?.revealed) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("未知的原生操作")) {
+          unsupportedByOldShell = true;
+        }
+        // Older v0.4.8 native shell without revealInFolder — try local server fallback below
+      }
+    }
+    const okLocal = await localRevealFile(settings.localServerUrl, target.path);
+    if (okLocal) return;
+    showExportToast({
+      kind: unsupportedByOldShell ? "info" : "error",
+      title: unsupportedByOldShell ? "升级桌面端即可一键定位文件夹" : "未能打开目标文件夹",
+      detail: unsupportedByOldShell
+        ? "文件已保存，点「设置 → 检查更新」升级至最新版即可一键在文件夹中打开"
+        : "请检查文件是否已被移动或删除（默认位于「下载」文件夹）",
+      durationMs: 6500,
+    });
+    return;
+  }
+
+  if (typeof target.chromeDownloadId === "number") {
+    const ok = revealChromeDownload(target.chromeDownloadId);
+    if (!ok) {
+      showExportToast({
+        kind: "info",
+        title: "请在浏览器下载列表查看",
+        detail: "文件已保存至浏览器默认「下载」文件夹",
+        durationMs: 6000,
+      });
+    }
+  }
 }
 
 const EMPTY_ICONS: Record<string, string> = {
@@ -543,6 +701,11 @@ function renderTranscript(): void {
       if (audio.src) {
         audio.currentTime = Math.max(0, seg.start);
         audio.play().catch(() => {});
+        const nowMs = Date.now();
+        if (currentMeeting && nowMs - lastPlaybackSeekSentAt > 30_000) {
+          lastPlaybackSeekSentAt = nowMs;
+          telemetry.track("playback_seek", { mode: currentMeeting.mode });
+        }
       }
     });
 
@@ -720,6 +883,7 @@ function renderAnalysis(): void {
       if (!text) return;
       const ok = await copyTextToClipboard(text);
       if (ok) {
+        telemetry.track("export_clicked", { format: "wechat_actions" });
         const orig = "复制发微信";
         copyActionsBtn.textContent = "已复制 ✓";
         copyActionsBtn.classList.add("copied");
@@ -733,6 +897,140 @@ function renderAnalysis(): void {
       }
     });
   }
+  renderFeedbackBar();
+}
+
+function resolveTelemetryEngine(): string {
+  if (currentMeeting?.telemetryMeta?.engine) return currentMeeting.telemetryMeta.engine;
+  if (settings?.engineMode === "cloud" && settings?.cloudAsr?.apiKey) return "cloud";
+  if (lastServerHealth?.engineDetail) return lastServerHealth.engineDetail;
+  if (lastServerHealth?.engine) return lastServerHealth.engine;
+  return "unknown";
+}
+
+function renderFeedbackBar(): void {
+  const bar = $("meetingFeedbackBar");
+  const voteBtns = $("feedbackVoteBtns");
+  const doneText = $("feedbackDoneText");
+  const detailBox = $("feedbackDetailBox");
+  const promptText = $("feedbackPromptText");
+  if (!currentMeeting || currentMeeting.segments.length === 0) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const key = currentMeeting.nativeSessionId || currentMeeting.id;
+  const alreadySent =
+    submittedFeedbackMeetings.has(key) ||
+    (() => {
+      try {
+        return sessionStorage.getItem(`ms_fb_${key}`) === "1";
+      } catch {
+        return false;
+      }
+    })();
+
+  if (alreadySent) {
+    voteBtns.classList.add("hidden");
+    detailBox.classList.add("hidden");
+    promptText.textContent = "本次效果反馈";
+    doneText.textContent = "✓ 已收到反馈，感谢帮助我们持续优化";
+    doneText.classList.remove("hidden");
+    return;
+  }
+
+  promptText.textContent = "本次转写与纪要效果如何？";
+  voteBtns.classList.remove("hidden");
+  doneText.classList.add("hidden");
+  detailBox.classList.add("hidden");
+  $("btnFeedbackUp").classList.remove("active");
+  $("btnFeedbackDown").classList.remove("active");
+  selectedFeedbackTags.clear();
+  $("feedbackTagsRow")
+    .querySelectorAll(".fb-tag")
+    .forEach((el) => el.classList.remove("selected"));
+  ($("feedbackNoteInput") as HTMLInputElement).value = "";
+}
+
+function setupFeedbackBarControls(): void {
+  const markSubmitted = (msg: string) => {
+    if (!currentMeeting) return;
+    const key = currentMeeting.nativeSessionId || currentMeeting.id;
+    submittedFeedbackMeetings.add(key);
+    try {
+      sessionStorage.setItem(`ms_fb_${key}`, "1");
+    } catch {
+      // ignore
+    }
+    $("feedbackVoteBtns").classList.add("hidden");
+    $("feedbackDetailBox").classList.add("hidden");
+    $("feedbackPromptText").textContent = "本次效果反馈";
+    $("feedbackDoneText").textContent = msg;
+    $("feedbackDoneText").classList.remove("hidden");
+  };
+
+  $("btnFeedbackUp").addEventListener("click", () => {
+    if (!currentMeeting) return;
+    telemetry.track(
+      "feedback_submitted",
+      {
+        rating: "up",
+        engine: resolveTelemetryEngine(),
+        mode: currentMeeting.mode,
+        audio_sec: Math.round(currentMeeting.durationSec || 0),
+        speakers_count: currentMeeting.speakerStats.length,
+        diarizer: currentMeeting.diarizerModel || lastServerHealth?.diarizerModel || "unknown",
+      },
+      true
+    );
+    markSubmitted("✓ 感谢点赞，已记录本次好评");
+  });
+
+  $("btnFeedbackDown").addEventListener("click", () => {
+    $("btnFeedbackDown").classList.add("active");
+    $("btnFeedbackUp").classList.remove("active");
+    $("feedbackDetailBox").classList.remove("hidden");
+  });
+
+  $("feedbackTagsRow")
+    .querySelectorAll<HTMLButtonElement>(".fb-tag")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tag = btn.dataset.tag || "";
+        if (!tag) return;
+        if (selectedFeedbackTags.has(tag)) {
+          selectedFeedbackTags.delete(tag);
+          btn.classList.remove("selected");
+        } else {
+          selectedFeedbackTags.add(tag);
+          btn.classList.add("selected");
+        }
+      });
+    });
+
+  $("btnFeedbackSubmit").addEventListener("click", () => {
+    if (!currentMeeting) return;
+    const note = ($("feedbackNoteInput") as HTMLInputElement).value.trim();
+    const tags = Array.from(selectedFeedbackTags);
+    if (tags.length === 0 && !note) {
+      tags.push("other");
+    }
+    telemetry.track(
+      "feedback_submitted",
+      {
+        rating: "down",
+        tags,
+        note,
+        engine: resolveTelemetryEngine(),
+        mode: currentMeeting.mode,
+        audio_sec: Math.round(currentMeeting.durationSec || 0),
+        speakers_count: currentMeeting.speakerStats.length,
+        diarizer: currentMeeting.diarizerModel || lastServerHealth?.diarizerModel || "unknown",
+      },
+      true
+    );
+    markSubmitted("✓ 感谢反馈，我们会针对性优化体验");
+  });
 }
 
 function clearWorkspaceView(state: "idle" | "recording" | "processing" = "idle"): void {
@@ -769,6 +1067,7 @@ function clearWorkspaceView(state: "idle" | "recording" | "processing" = "idle")
   ($("btnDlJson") as HTMLButtonElement).disabled = true;
   ($("btnCopyWechat") as HTMLButtonElement).disabled = true;
   ($("btnCopyMd") as HTMLButtonElement).disabled = true;
+  $("meetingFeedbackBar").classList.add("hidden");
 
   if (state === "recording") {
     $("transcriptList").innerHTML = emptyStateHtml(
@@ -1026,6 +1325,7 @@ function hideProcessingProgress(): void {
   if (isNativeMacApp()) {
     void nativeSetProcessingProgress({ active: false, percent: 0, label: "" });
   }
+  maybeShowPendingRestartPrompt();
 }
 
 async function waitForLocalEngineReady(timeoutMs = 600000): Promise<boolean> {
@@ -1104,6 +1404,7 @@ async function processAndSaveNativeResult(params: {
   });
   const expectedVal = ($("expectedSpeakers") as HTMLSelectElement).value;
   const expectedSpeakers = expectedVal ? Number(expectedVal) : null;
+  const startedAtMs = Date.now();
 
   try {
     const result = useFastFinalize
@@ -1133,6 +1434,8 @@ async function processAndSaveNativeResult(params: {
       resetLiveAccumState(null);
     }
 
+    const totalElapsedSec = Math.max(0.1, (Date.now() - startedAtMs) / 1000);
+    const meta = result.telemetryMeta;
     const nowIso = new Date().toISOString();
     const record: MeetingRecord = {
       id: `mtg-${Date.now()}`,
@@ -1150,7 +1453,49 @@ async function processAndSaveNativeResult(params: {
       analysis: result.analysis,
       audioUrl: result.audioUrl,
       nativeSessionId: result.nativeSessionId,
+      diarizerModel: result.diarizerModel,
+      telemetryMeta: meta,
     };
+
+    const audioSec = Math.max(0, meta?.audioSec ?? record.durationSec ?? 0);
+    const transSec = meta?.transcribeElapsedSec ?? totalElapsedSec;
+    const rtf = meta?.rtf ?? (audioSec > 0.5 ? Number((transSec / audioSec).toFixed(3)) : 0);
+    const engineTag =
+      meta?.engine ||
+      (settings.engineMode === "cloud" && settings.cloudAsr.apiKey
+        ? "cloud"
+        : lastServerHealth?.engineDetail || lastServerHealth?.engine || "unknown");
+    const diarizerTag = meta?.diarizerModel || record.diarizerModel || lastServerHealth?.diarizerModel || "unknown";
+
+    telemetry.track("transcribe_complete", {
+      mode: params.mode,
+      engine: engineTag,
+      diarizer: diarizerTag,
+      audio_sec: audioSec,
+      elapsed_sec: transSec,
+      rtf,
+      segments_count: record.segments.length,
+      speakers_count: record.speakerStats.length,
+      echo_filtered: record.echoFilteredCount,
+      fast_finalized: Boolean(useFastFinalize),
+    });
+
+    if ((meta?.vpAutoHitCount ?? 0) > 0) {
+      telemetry.track("voiceprint_auto_hit", {
+        vp_hits: meta!.vpAutoHitCount,
+        speakers_count: record.speakerStats.length,
+        diarizer: diarizerTag,
+      });
+    }
+
+    if (record.segments.length > 0 && record.analysis) {
+      telemetry.track("summary_generated", {
+        provider: record.analysis.provider || "unknown",
+        summary_elapsed_sec: meta?.summaryElapsedSec,
+        action_items_count: record.analysis.actionItems?.length ?? 0,
+        decisions_count: record.analysis.keyDecisions?.length ?? 0,
+      });
+    }
 
     await persistCurrentMeeting(record);
     await refreshHistoryBadge();
@@ -1166,10 +1511,26 @@ async function processAndSaveNativeResult(params: {
     hideProcessingProgress();
     processedNativeSessions.delete(params.sessionId);
     if (err instanceof JobCancelledError) {
+      telemetry.track("transcribe_failed", {
+        mode: params.mode,
+        stage: "cancelled",
+        error_code: "cancelled",
+        engine: lastServerHealth?.engineDetail || lastServerHealth?.engine || "unknown",
+      });
       if (!currentMeeting) clearWorkspaceView("idle");
       setStatus("⏹ 已取消当前转写任务（原始录音已安全保留在「📚 历史记录」中，可随时重新打开）。", "info");
       return;
     }
+    telemetry.track(
+      "transcribe_failed",
+      {
+        mode: params.mode,
+        stage: "transcribing",
+        error_code: classifySafeErrorCode(err),
+        engine: lastServerHealth?.engineDetail || lastServerHealth?.engine || "unknown",
+      },
+      true
+    );
     clearWorkspaceView("idle");
     setStatus(
       `❌ 处理失败：${err instanceof Error ? err.message : String(err)}（录音文件已安全保存，可点右上角「📚 历史记录」一键重转）`,
@@ -1178,9 +1539,131 @@ async function processAndSaveNativeResult(params: {
   }
 }
 
+function hideMicLowAlert(): void {
+  const el = document.getElementById("micLowAlertBanner");
+  if (el) el.classList.add("hidden");
+}
+
+function updateMicDeviceHintUi(): void {
+  const hint = document.getElementById("micDeviceHint");
+  if (!hint) return;
+  if (activeMicMuted) {
+    hint.textContent = "系统已静音";
+    hint.className = "mic-device-hint warn";
+  } else if (activeMicIsVirtual) {
+    hint.textContent = "虚拟设备（若无声请切回真实麦克风）";
+    hint.className = "mic-device-hint warn";
+  } else if (activeMicName) {
+    hint.textContent = "已开启人声自动增益";
+    hint.className = "mic-device-hint";
+  } else {
+    hint.textContent = "";
+    hint.className = "mic-device-hint";
+  }
+}
+
+function populateMicSelect(selectEl: HTMLSelectElement | null, info: NativeAudioInputsResult): void {
+  if (!selectEl) return;
+  const defDev = info.devices.find((d) => d.isDefault);
+  const defLabel = defDev ? `跟随系统默认（${defDev.name}）` : "跟随系统默认麦克风";
+  const opts: Array<{ value: string; label: string }> = [{ value: "", label: defLabel }];
+  for (const d of info.devices) {
+    const tags: string[] = [];
+    if (d.isDefault) tags.push("默认");
+    if (d.isVirtual) tags.push("虚拟");
+    if (d.isMuted) tags.push("已静音");
+    const suffix = tags.length ? `（${tags.join(" · ")}）` : "";
+    opts.push({ value: d.uid, label: `${d.name}${suffix}` });
+  }
+  selectEl.innerHTML = opts
+    .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+    .join("");
+  selectEl.value = info.selectedUid || "";
+  if (selectEl.value !== (info.selectedUid || "")) {
+    selectEl.value = "";
+  }
+}
+
+async function refreshNativeAudioInputs(): Promise<void> {
+  if (!isNativeMacApp()) return;
+  try {
+    const info = await nativeListAudioInputs();
+    lastAudioInputs = info;
+    activeMicName = info.activeName || "";
+    activeMicIsVirtual = Boolean(info.activeIsVirtual);
+    activeMicMuted = Boolean(info.activeMuted);
+    populateMicSelect(document.getElementById("micDeviceSelect") as HTMLSelectElement | null, info);
+    populateMicSelect(document.getElementById("cfgMicDeviceSelect") as HTMLSelectElement | null, info);
+    document.getElementById("micDeviceBar")?.classList.remove("hidden");
+    document.getElementById("cfgMicDeviceRow")?.classList.remove("hidden");
+    updateMicDeviceHintUi();
+  } catch {
+    // Older desktop shell without listAudioInputs — degrade silently
+  }
+}
+
+async function handleSelectAudioInput(uid: string): Promise<void> {
+  if (!isNativeMacApp()) return;
+  try {
+    const info = await nativeSetAudioInput(uid);
+    lastAudioInputs = info;
+    activeMicName = info.activeName || "";
+    activeMicIsVirtual = Boolean(info.activeIsVirtual);
+    activeMicMuted = Boolean(info.activeMuted);
+    activeRecordPeakMic = 0;
+    micAlertDismissedForSession = false;
+    hideMicLowAlert();
+    populateMicSelect(document.getElementById("micDeviceSelect") as HTMLSelectElement | null, info);
+    populateMicSelect(document.getElementById("cfgMicDeviceSelect") as HTMLSelectElement | null, info);
+    updateMicDeviceHintUi();
+    setStatus(`🎤 已切换麦克风：${info.activeName || "系统默认麦克风"}`, "success");
+  } catch (err) {
+    setStatus(`切换麦克风失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    void refreshNativeAudioInputs();
+  }
+}
+
+function evaluateLowMicAlert(elapsedSec: number, micLevel: number, isPausedNow: boolean): void {
+  if (isPausedNow) return;
+  const mode = ($("captureMode") as HTMLSelectElement).value as CaptureMode;
+  if (mode === "system_only") {
+    hideMicLowAlert();
+    return;
+  }
+  if (micLevel >= 0.08) {
+    hideMicLowAlert();
+    return;
+  }
+  if (micAlertDismissedForSession) return;
+
+  const banner = document.getElementById("micLowAlertBanner");
+  const textEl = document.getElementById("micLowAlertText");
+  if (!banner || !textEl) return;
+
+  const devLabel = activeMicName ? `「${activeMicName}」` : "";
+  if (activeMicMuted) {
+    textEl.textContent = `⚠️ 当前麦克风${devLabel}处于系统静音状态，请取消静音或在上方切换输入麦克风。`;
+    banner.classList.remove("hidden");
+    return;
+  }
+  if (activeMicIsVirtual && elapsedSec >= 4 && activeRecordPeakMic < 0.04) {
+    textEl.textContent = `⚠️ 当前正在采集虚拟音频设备${devLabel}且未检测到声音，请在上方切换为真实麦克风。`;
+    banner.classList.remove("hidden");
+    return;
+  }
+  if (elapsedSec >= 6 && activeRecordPeakMic < 0.04) {
+    textEl.textContent = `⚠️ 当前麦克风${devLabel}几乎未检测到人声：请检查上方是否选错输入设备、系统输入音量过低或系统麦克风权限。`;
+    banner.classList.remove("hidden");
+  }
+}
+
 function updateRecordingUiState(recording: boolean, paused: boolean): void {
   isRecording = recording;
   isPaused = paused;
+  if (!recording) {
+    hideMicLowAlert();
+    micAlertDismissedForSession = false;
+  }
   $("btnStart").classList.toggle("hidden", recording);
   $("btnPause").classList.toggle("hidden", !recording);
   $("btnStop").classList.toggle("hidden", !recording);
@@ -1214,6 +1697,7 @@ async function runProcessingPipeline(params: {
   remoteBlob?: Blob;
   singleBlob?: Blob;
   durationSec: number;
+  isImport?: boolean;
 }): Promise<void> {
   showProcessingProgress({
     status: "running",
@@ -1227,6 +1711,8 @@ async function runProcessingPipeline(params: {
   });
   const expectedVal = ($("expectedSpeakers") as HTMLSelectElement).value;
   const expectedSpeakers = expectedVal ? Number(expectedVal) : null;
+  const startedAtMs = Date.now();
+  const telemetryMode = params.isImport ? "import" : params.mode;
 
   try {
     const result = await processMeetingAudio({
@@ -1240,6 +1726,8 @@ async function runProcessingPipeline(params: {
       onProgress: showProcessingProgress,
     });
 
+    const totalElapsedSec = Math.max(0.1, (Date.now() - startedAtMs) / 1000);
+    const meta = result.telemetryMeta;
     const nowIso = new Date().toISOString();
     const record: MeetingRecord = {
       id: `mtg-${Date.now()}`,
@@ -1258,7 +1746,47 @@ async function runProcessingPipeline(params: {
       audioBlob: params.singleBlob || params.remoteBlob || params.micBlob,
       micBlob: params.micBlob,
       remoteBlob: params.remoteBlob,
+      diarizerModel: result.diarizerModel,
+      telemetryMeta: meta,
     };
+
+    const audioSec = Math.max(0, meta?.audioSec ?? record.durationSec ?? 0);
+    const transSec = meta?.transcribeElapsedSec ?? totalElapsedSec;
+    const rtf = meta?.rtf ?? (audioSec > 0.5 ? Number((transSec / audioSec).toFixed(3)) : 0);
+    const engineTag =
+      meta?.engine ||
+      (settings.engineMode === "cloud" && settings.cloudAsr.apiKey
+        ? "cloud"
+        : lastServerHealth?.engineDetail || lastServerHealth?.engine || "unknown");
+    const diarizerTag = meta?.diarizerModel || record.diarizerModel || lastServerHealth?.diarizerModel || "unknown";
+
+    telemetry.track("transcribe_complete", {
+      mode: telemetryMode,
+      engine: engineTag,
+      diarizer: diarizerTag,
+      audio_sec: audioSec,
+      elapsed_sec: transSec,
+      rtf,
+      segments_count: record.segments.length,
+      speakers_count: record.speakerStats.length,
+      echo_filtered: record.echoFilteredCount,
+      fast_finalized: false,
+    });
+    if ((meta?.vpAutoHitCount ?? 0) > 0) {
+      telemetry.track("voiceprint_auto_hit", {
+        vp_hits: meta!.vpAutoHitCount,
+        speakers_count: record.speakerStats.length,
+        diarizer: diarizerTag,
+      });
+    }
+    if (record.segments.length > 0 && record.analysis) {
+      telemetry.track("summary_generated", {
+        provider: record.analysis.provider || "unknown",
+        summary_elapsed_sec: meta?.summaryElapsedSec,
+        action_items_count: record.analysis.actionItems?.length ?? 0,
+        decisions_count: record.analysis.keyDecisions?.length ?? 0,
+      });
+    }
 
     await saveMeeting(record);
     await refreshHistoryBadge();
@@ -1271,10 +1799,24 @@ async function runProcessingPipeline(params: {
   } catch (err) {
     hideProcessingProgress();
     if (err instanceof JobCancelledError) {
+      telemetry.track("transcribe_failed", {
+        mode: telemetryMode,
+        stage: "cancelled",
+        error_code: "cancelled",
+      });
       if (!currentMeeting) clearWorkspaceView("idle");
       setStatus("⏹ 已取消当前转写任务。", "info");
       return;
     }
+    telemetry.track(
+      "transcribe_failed",
+      {
+        mode: telemetryMode,
+        stage: "transcribing",
+        error_code: classifySafeErrorCode(err),
+      },
+      true
+    );
     setStatus(`❌ 处理失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
@@ -1294,6 +1836,17 @@ async function stopAndProcess(): Promise<void> {
     try {
       const stopRes = await nativeStopRecording();
       nativeSessionId = null;
+      const micSilent = (stopRes.mode === "dual" || stopRes.mode === "mic_only") && activeRecordPeakMic < 0.015;
+      const remoteSilent = (stopRes.mode === "dual" || stopRes.mode === "system_only") && activeRecordPeakRemote < 0.015;
+      const silentWarning = stopRes.durationSec >= 8 && (micSilent || remoteSilent);
+      telemetry.track("record_stop", {
+        mode: stopRes.mode,
+        trigger: activeRecordTrigger,
+        elapsed_sec: stopRes.durationSec,
+        mic_silent: micSilent,
+        remote_silent: remoteSilent,
+        silent_warning: silentWarning,
+      });
       await processAndSaveNativeResult(stopRes);
     } catch (err) {
       nativeSessionId = null;
@@ -1320,6 +1873,16 @@ async function stopAndProcess(): Promise<void> {
 
   try {
     const recResult = await currentRecorder.stop();
+    const micSilent = (mode === "dual" || mode === "mic_only") && activeRecordPeakMic < 0.015;
+    const remoteSilent = (mode === "dual" || mode === "system_only") && activeRecordPeakRemote < 0.015;
+    telemetry.track("record_stop", {
+      mode,
+      trigger: activeRecordTrigger,
+      elapsed_sec: recResult.durationSec,
+      mic_silent: micSilent,
+      remote_silent: remoteSilent,
+      silent_warning: recResult.durationSec >= 8 && (micSilent || remoteSilent),
+    });
     if (currentDraftId) {
       await deleteRecordingDraft(currentDraftId);
       currentDraftId = null;
@@ -1337,8 +1900,16 @@ async function stopAndProcess(): Promise<void> {
   }
 }
 
-async function startRecording(): Promise<void> {
+async function startRecording(trigger: "manual" | "quick_banner" = "manual"): Promise<void> {
   if (isRecording) return;
+  activeRecordTrigger = trigger;
+  activeRecordPeakMic = 0;
+  activeRecordPeakRemote = 0;
+  micAlertDismissedForSession = false;
+  hideMicLowAlert();
+  if (isNativeMacApp()) {
+    void refreshNativeAudioInputs();
+  }
   const titleInput = $("meetingTitle") as HTMLInputElement;
   if (!titleInput.value.trim() || (currentMeeting && titleInput.value.trim() === currentMeeting.title)) {
     titleInput.value = defaultMeetingTitle();
@@ -1357,9 +1928,24 @@ async function startRecording(): Promise<void> {
       updateRecordingUiState(true, false);
       updateTencentMeetingUi(currentTmState, ($("autoRecordChk") as HTMLInputElement).checked);
       startNativeLivePolling(res.sessionId);
-      setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 会议系统音频，零录屏）...", "success");
+      telemetry.track("record_start", {
+        mode,
+        trigger,
+        live_mode: settings.liveTranscribeEnabled,
+      });
+      setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 腾讯会议系统音，零录屏）...", "success");
     } catch (err) {
       updateRecordingUiState(false, false);
+      telemetry.track(
+        "transcribe_failed",
+        {
+          mode,
+          stage: "recording",
+          error_code: classifySafeErrorCode(err),
+          permission_error: classifySafeErrorCode(err) === "permission_denied",
+        },
+        true
+      );
       setStatus(
         `无法启动录音：${err instanceof Error ? err.message : String(err)}`,
         "error"
@@ -1373,6 +1959,8 @@ async function startRecording(): Promise<void> {
 
   const nextRecorder = new DualTrackRecorder(mode, {
     onLevels: (micLv, remLv) => {
+      if (micLv > activeRecordPeakMic) activeRecordPeakMic = micLv;
+      if (remLv > activeRecordPeakRemote) activeRecordPeakRemote = remLv;
       $("micMeterFill").style.width = `${Math.round(micLv * 100)}%`;
       $("remoteMeterFill").style.width = `${Math.round(remLv * 100)}%`;
       $("micDbText").textContent = micLv > 0.05 ? "有声" : "安静";
@@ -1417,9 +2005,25 @@ async function startRecording(): Promise<void> {
     await nextRecorder.start();
     recorder = nextRecorder;
     updateRecordingUiState(true, false);
-    setStatus("🔴 正在双轨录制中（左声道=我，右声道=远端会议系统音）...", "success");
+    telemetry.track("record_start", {
+      mode,
+      trigger,
+      live_mode: settings.liveTranscribeEnabled,
+    });
+    setStatus("🔴 正在双轨录制中（左声道=我，右声道=腾讯会议系统音）...", "success");
   } catch (err) {
     updateRecordingUiState(false, false);
+    const errCode = err instanceof MissingSystemAudioError ? "missing_system_audio" : classifySafeErrorCode(err);
+    telemetry.track(
+      "transcribe_failed",
+      {
+        mode,
+        stage: "recording",
+        error_code: errCode,
+        permission_error: errCode === "permission_denied",
+      },
+      true
+    );
     if (err instanceof MissingSystemAudioError) {
       setStatus(err.message, "error");
     } else {
@@ -1806,9 +2410,16 @@ async function confirmRename(continueNext = false): Promise<void> {
     const saveVp = ($("saveVoiceprintChk") as HTMLInputElement).checked;
     if (saveVp && emb?.length) {
       try {
+        const existingBefore = Boolean(currentMeeting.speakerEmbeddings?.[newName] && oldName !== newName);
         await upsertVoiceprint(settings.localServerUrl, newName, emb);
         vpSaved = true;
         await refreshEngineStatus();
+        const isMicSpk = currentMeeting.segments.some((s) => s.speaker === newName && s.source === "mic");
+        telemetry.track("voiceprint_save", {
+          vp_source: isMicSpk ? "mic" : "remote",
+          vp_is_merge: existingBefore,
+          vp_total_saved: lastServerHealth?.voiceprintsCount ?? 0,
+        });
       } catch {
         // Non-fatal if local engine is offline
       }
@@ -2224,6 +2835,20 @@ function renderLocalEngineGuide(state: NativeLocalEngineState): void {
     msgEl.textContent = `⚠️ ${state.error}`;
     btn.disabled = false;
     btn.textContent = "🔄 重试安装本机 Whisper";
+    const errCode = classifySafeErrorCode(state.error);
+    if (lastBootstrapErrorKey !== `${errCode}:${state.runtimeInstalled}:${state.modelCached}`) {
+      lastBootstrapErrorKey = `${errCode}:${state.runtimeInstalled}:${state.modelCached}`;
+      telemetry.track(
+        "bootstrap_failed",
+        {
+          stage: "bootstrap",
+          error_code: errCode,
+          has_local_engine: state.runtimeInstalled,
+          model_cached: state.modelCached,
+        },
+        true
+      );
+    }
   } else {
     track.classList.add("hidden");
     if (state.runtimeInstalled && !state.modelCached) {
@@ -2246,6 +2871,39 @@ function renderLocalEngineGuide(state: NativeLocalEngineState): void {
   }
 }
 
+function isAppBusyWithMeeting(): boolean {
+  const progressVisible = !$("progressPanel").classList.contains("hidden");
+  return isRecording || isProcessingNativeStop || progressVisible;
+}
+
+function openUpdateRestartModal(state: NativeUpdateState): void {
+  const ver = state.readyVersion || state.latestVersion || "";
+  $("updateRestartTitle").textContent = ver ? `新版本 v${ver} 已更新完成` : "新版本已更新完成";
+  $("updateRestartDesc").textContent =
+    "新版本已在后台静默下载并完成安全校验。点击「确认并立即重启」将立刻应用更新（约 2 秒，您的录音、声纹与配置均完整保留）。";
+  const notesEl = $("updateRestartNotes");
+  const notes = (state.notes || "").trim();
+  if (notes) {
+    notesEl.textContent = notes;
+    notesEl.classList.remove("hidden");
+  } else {
+    notesEl.classList.add("hidden");
+  }
+  $("updateRestartModal").classList.remove("hidden");
+}
+
+function maybeShowPendingRestartPrompt(): void {
+  if (!pendingRestartPromptState) return;
+  if (isAppBusyWithMeeting()) return;
+  const st = pendingRestartPromptState;
+  pendingRestartPromptState = null;
+  const readyVer = st.readyVersion || st.latestVersion || "";
+  if (st.phase === "ready_to_restart" && readyVer && restartModalPromptedVersion !== readyVer) {
+    restartModalPromptedVersion = readyVer;
+    openUpdateRestartModal(st);
+  }
+}
+
 function renderNativeUpdateUi(state: NativeUpdateState): void {
   latestUpdateState = state;
   const btn = $("btnCheckUpdate");
@@ -2255,10 +2913,20 @@ function renderNativeUpdateUi(state: NativeUpdateState): void {
   const trackEl = $("updateProgressTrack");
   const fillEl = $("updateProgressFill");
   const installBtn = $("btnInstallUpdate") as HTMLButtonElement;
+  const enableAutoBtn = $("btnEnableAutoUpdate") as HTMLButtonElement;
   const dismissBtn = $("btnDismissUpdate");
+  const autoChk = document.getElementById("cfgAutoUpdateEnabled") as HTMLInputElement | null;
+
+  if (autoChk && typeof state.autoUpdateEnabled === "boolean") {
+    autoChk.checked = state.autoUpdateEnabled;
+  }
 
   btn.classList.remove("hidden", "update-ready");
-  if (state.phase === "available" && state.latestVersion) {
+  if (state.phase === "ready_to_restart") {
+    const ver = state.readyVersion || state.latestVersion || "";
+    btn.textContent = `✨ 重启更新 v${ver}`;
+    btn.classList.add("update-ready");
+  } else if (state.phase === "available" && state.latestVersion) {
     btn.textContent = `⬆️ 新版本 v${state.latestVersion}`;
     btn.classList.add("update-ready");
   } else if (state.phase === "checking") {
@@ -2275,11 +2943,35 @@ function renderNativeUpdateUi(state: NativeUpdateState): void {
   const verEl = document.getElementById("cfgAppVersionText");
   if (verEl && state.currentVersion) verEl.textContent = `v${state.currentVersion}`;
 
+  if (state.phase === "ready_to_restart") {
+    manualUpdateInFlight = false;
+    const readyVer = state.readyVersion || state.latestVersion || "";
+    if (readyVer && restartModalPromptedVersion !== readyVer) {
+      if (isAppBusyWithMeeting()) {
+        pendingRestartPromptState = state;
+      } else {
+        restartModalPromptedVersion = readyVer;
+        openUpdateRestartModal(state);
+      }
+    }
+  } else if (state.phase === "error" || state.phase === "up_to_date") {
+    manualUpdateInFlight = false;
+  }
+
+  const isSilentAutoBackground =
+    Boolean(state.autoUpdateEnabled) &&
+    !manualUpdateInFlight &&
+    (state.phase === "downloading" || state.phase === "verifying");
+
+  const activeTransfer =
+    state.phase === "downloading" || state.phase === "verifying" || state.phase === "installing";
+
+  const targetVer = state.readyVersion || state.latestVersion || "";
   const shouldShowBanner =
-    state.phase === "downloading" ||
-    state.phase === "verifying" ||
     state.phase === "installing" ||
-    (state.phase === "available" && state.latestVersion !== updateBannerDismissedVersion);
+    (activeTransfer && !isSilentAutoBackground) ||
+    (state.phase === "ready_to_restart" && targetVer !== updateBannerDismissedVersion) ||
+    (state.phase === "available" && !state.autoUpdateEnabled && targetVer !== updateBannerDismissedVersion);
 
   if (!shouldShowBanner) {
     banner.classList.add("hidden");
@@ -2287,22 +2979,29 @@ function renderNativeUpdateUi(state: NativeUpdateState): void {
   }
 
   banner.classList.remove("hidden");
-  textEl.textContent = state.message || `发现新版本 v${state.latestVersion || ""}`;
+  if (state.phase === "ready_to_restart") {
+    textEl.textContent = state.message || `新版本 v${targetVer} 已更新完成，确认后立即重启生效`;
+  } else {
+    textEl.textContent = state.message || `发现新版本 v${targetVer}`;
+  }
 
   const notes = (state.notes || "").trim();
-  if (notes && state.phase === "available") {
+  if (notes && (state.phase === "available" || state.phase === "ready_to_restart")) {
     notesEl.textContent = notes;
     notesEl.classList.remove("hidden");
   } else {
     notesEl.classList.add("hidden");
   }
 
-  const activeTransfer =
-    state.phase === "downloading" || state.phase === "verifying" || state.phase === "installing";
   trackEl.classList.toggle("hidden", !activeTransfer);
   fillEl.style.width = `${Math.max(0, Math.min(100, state.downloadProgress || 0))}%`;
+  installBtn.textContent = state.phase === "ready_to_restart" ? "确认并立即重启" : "更新并重启";
   installBtn.classList.toggle("hidden", activeTransfer);
   installBtn.disabled = activeTransfer;
+  enableAutoBtn.classList.toggle(
+    "hidden",
+    activeTransfer || state.phase !== "available" || Boolean(state.autoUpdateEnabled)
+  );
   dismissBtn.classList.toggle("hidden", activeTransfer);
 }
 
@@ -2460,6 +3159,7 @@ function openSettingsModal(tab?: unknown): void {
   ($("cfgMyName") as HTMLInputElement).value = settings.myName;
   ($("cfgLanguage") as HTMLSelectElement).value = settings.language;
   ($("cfgLiveTranscribe") as HTMLInputElement).checked = settings.liveTranscribeEnabled;
+  ($("cfgTelemetryEnabled") as HTMLInputElement).checked = settings.telemetryEnabled !== false;
   const llmBaseEl = $("cfgLlmBase") as HTMLInputElement;
   const llmKeyEl = $("cfgLlmKey") as HTMLInputElement;
   const llmModelEl = $("cfgLlmModel") as HTMLInputElement;
@@ -2476,12 +3176,16 @@ function openSettingsModal(tab?: unknown): void {
   ($("cfgAsrKey") as HTMLInputElement).value = settings.cloudAsr.apiKey;
   ($("cfgAsrModel") as HTMLInputElement).value = settings.cloudAsr.model;
   if (isNativeMacApp()) {
+    void refreshNativeAudioInputs();
     $("nativeUpdateSettingsBlock").classList.remove("hidden");
     $("cfgAppVersionText").textContent = `v${latestUpdateState?.currentVersion || "0.3.0"}`;
-    const defaultFeed = "https://spacebit.cn/meeting-scribe/releases/latest.json";
+    ($("cfgAutoUpdateEnabled") as HTMLInputElement).checked = Boolean(latestUpdateState?.autoUpdateEnabled);
     const curFeed = latestUpdateState?.feedUrl || "";
-    ($("cfgUpdateFeedUrl") as HTMLInputElement).value =
-      curFeed && curFeed !== defaultFeed ? curFeed : "";
+    const isOfficialFeed =
+      !curFeed ||
+      curFeed === "https://spacebit.cn/meeting-scribe/releases/latest.json" ||
+      curFeed === "https://spacebit.cn/meeting-scribe/releases/latest-win.json";
+    ($("cfgUpdateFeedUrl") as HTMLInputElement).value = isOfficialFeed ? "" : curFeed;
   }
   switchSettingsTab(typeof tab === "string" ? tab : "general");
   syncAppearanceControls();
@@ -2495,6 +3199,7 @@ async function handleSaveSettings(): Promise<void> {
     myName: ($("cfgMyName") as HTMLInputElement).value.trim() || "我",
     language: ($("cfgLanguage") as HTMLSelectElement).value,
     liveTranscribeEnabled: ($("cfgLiveTranscribe") as HTMLInputElement).checked,
+    telemetryEnabled: ($("cfgTelemetryEnabled") as HTMLInputElement).checked,
     llm: {
       apiBase: ($("cfgLlmBase") as HTMLInputElement).value.trim(),
       apiKey: ($("cfgLlmKey") as HTMLInputElement).value.trim(),
@@ -2507,6 +3212,7 @@ async function handleSaveSettings(): Promise<void> {
     },
   };
   await saveSettings(settings);
+  telemetry.configure({ enabled: settings.telemetryEnabled !== false });
   ($("liveModeChk") as HTMLInputElement).checked = settings.liveTranscribeEnabled;
   if (isNativeMacApp()) {
     const customFeed = ($("cfgUpdateFeedUrl") as HTMLInputElement).value.trim();
@@ -2576,6 +3282,7 @@ async function initStudio(): Promise<void> {
   setupAppearanceControls();
   setupChromeInteractions();
   setupRecordPrefs();
+  setupFeedbackBarControls();
   try {
     const cachedCount = localStorage.getItem("ms_history_count");
     if (cachedCount !== null) {
@@ -2593,6 +3300,36 @@ async function initStudio(): Promise<void> {
   }
 
   settings = await loadSettings();
+  const detectPlatform = (): TelemetryPlatform => {
+    const p = getNativePlatform();
+    if (p === "darwin") return "macos";
+    if (p === "win32") return "windows";
+    if (typeof chrome !== "undefined" && Boolean((chrome.runtime as { id?: string } | undefined)?.id)) {
+      return "chrome";
+    }
+    return "web";
+  };
+  const isDevSession = (() => {
+    try {
+      return (
+        params.get("dev") === "1" ||
+        localStorage.getItem("ms_telemetry_dev") === "1"
+      );
+    } catch {
+      return false;
+    }
+  })();
+  telemetry.configure({
+    enabled: settings.telemetryEnabled !== false,
+    platform: detectPlatform(),
+    isDev: isDevSession,
+  });
+  ($("cfgTelemetryEnabled") as HTMLInputElement).checked = settings.telemetryEnabled !== false;
+  $("cfgTelemetryEnabled").addEventListener("change", async (e) => {
+    settings.telemetryEnabled = (e.target as HTMLInputElement).checked;
+    telemetry.configure({ enabled: settings.telemetryEnabled });
+    await saveSettings(settings);
+  });
   ($("liveModeChk") as HTMLInputElement).checked = settings.liveTranscribeEnabled;
   $("liveModeChk").addEventListener("change", async (e) => {
     settings.liveTranscribeEnabled = (e.target as HTMLInputElement).checked;
@@ -2611,8 +3348,8 @@ async function initStudio(): Promise<void> {
   await refreshHistoryBadge();
   await checkDraftRecovery();
 
-  $("btnStart").addEventListener("click", startRecording);
-  $("btnQuickStartTm").addEventListener("click", startRecording);
+  $("btnStart").addEventListener("click", () => void startRecording("manual"));
+  $("btnQuickStartTm").addEventListener("click", () => void startRecording("quick_banner"));
   $("btnPause").addEventListener("click", async () => {
     if (isNativeMacApp() && nativeSessionId) {
       if (isPaused) {
@@ -2666,6 +3403,7 @@ async function initStudio(): Promise<void> {
       mode,
       singleBlob: file,
       durationSec: 0,
+      isImport: true,
     });
     (e.target as HTMLInputElement).value = "";
   });
@@ -2675,9 +3413,26 @@ async function initStudio(): Promise<void> {
     renderTranscript();
   });
 
+  $("btnRefreshMicDevices").addEventListener("click", () => {
+    void refreshNativeAudioInputs();
+  });
+  $("micDeviceSelect").addEventListener("change", (e) => {
+    void handleSelectAudioInput((e.target as HTMLSelectElement).value);
+  });
+  $("cfgMicDeviceSelect").addEventListener("change", (e) => {
+    void handleSelectAudioInput((e.target as HTMLSelectElement).value);
+  });
+  $("btnDismissMicAlert").addEventListener("click", () => {
+    micAlertDismissedForSession = true;
+    hideMicLowAlert();
+  });
   $("btnRefreshEngine").addEventListener("click", refreshEngineStatus);
   $("btnCheckUpdate").addEventListener("click", async () => {
     if (!isNativeMacApp()) return;
+    if (latestUpdateState?.phase === "ready_to_restart") {
+      openUpdateRestartModal(latestUpdateState);
+      return;
+    }
     if (latestUpdateState?.phase === "available") {
       updateBannerDismissedVersion = null;
       renderNativeUpdateUi(latestUpdateState);
@@ -2690,8 +3445,15 @@ async function initStudio(): Promise<void> {
       renderNativeUpdateUi(snap);
       if (snap.phase === "up_to_date") {
         setStatus(`✅ ${snap.message}`, "success");
+      } else if (snap.phase === "ready_to_restart") {
+        openUpdateRestartModal(snap);
       } else if (snap.phase === "available") {
-        setStatus(`🆕 ${snap.message}，点击上方「立即更新并重启」即可自动升级。`, "success");
+        setStatus(
+          snap.autoUpdateEnabled
+            ? `⬇️ 发现新版本 v${snap.latestVersion || ""}，正在后台静默下载准备中...`
+            : `🆕 ${snap.message}，点击上方「更新并重启」即可自动升级。`,
+          "success"
+        );
       } else if (snap.phase === "error") {
         setStatus(`⚠️ ${snap.message}`, "error");
       }
@@ -2702,14 +3464,83 @@ async function initStudio(): Promise<void> {
   $("btnInstallUpdate").addEventListener("click", async () => {
     if (!isNativeMacApp()) return;
     try {
-      await nativeInstallUpdate();
+      if (latestUpdateState?.phase === "ready_to_restart") {
+        await nativeApplyStagedUpdate();
+      } else {
+        manualUpdateInFlight = true;
+        await nativeInstallUpdate();
+      }
     } catch (err) {
+      manualUpdateInFlight = false;
       setStatus(`启动更新失败：${err instanceof Error ? err.message : String(err)}`, "error");
     }
   });
+  $("btnEnableAutoUpdate").addEventListener("click", () => {
+    $("autoUpdateConsentModal").classList.remove("hidden");
+  });
+  $("cfgAutoUpdateEnabled").addEventListener("change", async (e) => {
+    const chk = e.target as HTMLInputElement;
+    if (!isNativeMacApp()) {
+      chk.checked = false;
+      return;
+    }
+    if (chk.checked) {
+      // Require explicit first-time consent confirmation before enabling silent auto-updates
+      chk.checked = false;
+      $("autoUpdateConsentModal").classList.remove("hidden");
+      return;
+    }
+    try {
+      const snap = await nativeSetAutoUpdate(false);
+      renderNativeUpdateUi(snap);
+      setStatus("已关闭自动静默更新（仍会每 2 小时提醒新版本）。", "info");
+    } catch (err) {
+      chk.checked = Boolean(latestUpdateState?.autoUpdateEnabled);
+      setStatus(`切换自动更新失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    }
+  });
+  $("btnCancelAutoUpdateConsent").addEventListener("click", () => {
+    $("autoUpdateConsentModal").classList.add("hidden");
+  });
+  $("btnConfirmAutoUpdateConsent").addEventListener("click", async () => {
+    $("autoUpdateConsentModal").classList.add("hidden");
+    if (!isNativeMacApp()) return;
+    try {
+      const snap = await nativeSetAutoUpdate(true);
+      renderNativeUpdateUi(snap);
+      setStatus(
+        snap.phase === "available" || snap.phase === "downloading"
+          ? "✅ 已开启自动静默更新！正在后台静默下载新版本，完成后将提醒您确认重启。"
+          : "✅ 已开启自动静默更新：此后每 2 小时自动检测并在后台静默更新，就绪后仅提醒确认重启。",
+        "success"
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus(
+        msg.includes("未知的原生操作")
+          ? "当前为旧版桌面端壳，请先点「更新并重启」升级一次即可启用自动静默更新。"
+          : `开启自动更新失败：${msg}`,
+        "error"
+      );
+    }
+  });
+  $("btnDeferRestartUpdate").addEventListener("click", () => {
+    $("updateRestartModal").classList.add("hidden");
+    setStatus("已保留更新包，随时可点击顶部横幅或菜单栏「确认并立即重启」生效。", "info");
+  });
+  $("btnConfirmRestartUpdate").addEventListener("click", async () => {
+    $("updateRestartModal").classList.add("hidden");
+    if (!isNativeMacApp()) return;
+    try {
+      await nativeApplyStagedUpdate();
+    } catch (err) {
+      setStatus(`重启应用更新失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    }
+  });
   $("btnDismissUpdate").addEventListener("click", () => {
-    if (latestUpdateState?.latestVersion) {
-      updateBannerDismissedVersion = latestUpdateState.latestVersion;
+    const ver = latestUpdateState?.readyVersion || latestUpdateState?.latestVersion;
+    if (ver) {
+      updateBannerDismissedVersion = ver;
     }
     $("updateBanner").classList.add("hidden");
   });
@@ -2804,32 +3635,153 @@ async function initStudio(): Promise<void> {
   $("btnReanalyze").addEventListener("click", async () => {
     if (!currentMeeting) return;
     setStatus("正在重新分析会议纪要...", "info");
-    const res = await reanalyzeMeetingRemote(currentMeeting, settings);
-    currentMeeting.speakerStats = res.speakerStats;
-    currentMeeting.analysis = res.analysis;
-    currentMeeting.updatedAt = new Date().toISOString();
-    await persistCurrentMeeting(currentMeeting);
-    renderAnalysis();
-    setStatus("重新分析完成。", "success");
+    const t0 = Date.now();
+    try {
+      const res = await reanalyzeMeetingRemote(currentMeeting, settings);
+      currentMeeting.speakerStats = res.speakerStats;
+      currentMeeting.analysis = res.analysis;
+      currentMeeting.updatedAt = new Date().toISOString();
+      await persistCurrentMeeting(currentMeeting);
+      renderAnalysis();
+      telemetry.track("summary_generated", {
+        provider: res.analysis.provider || "unknown",
+        summary_elapsed_sec: (Date.now() - t0) / 1000,
+        action_items_count: res.analysis.actionItems?.length ?? 0,
+        decisions_count: res.analysis.keyDecisions?.length ?? 0,
+      });
+      setStatus("重新分析完成。", "success");
+    } catch (err) {
+      telemetry.track("summary_failed", {
+        stage: "analyzing",
+        error_code: classifySafeErrorCode(err),
+      });
+      setStatus(`重新分析失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   });
+
+  const exportToastEl = document.getElementById("exportToast");
+  exportToastEl?.addEventListener("mouseenter", () => {
+    exportToastHovering = true;
+    if (exportToastHideTimer !== null) {
+      window.clearTimeout(exportToastHideTimer);
+      exportToastHideTimer = null;
+    }
+  });
+  exportToastEl?.addEventListener("mouseleave", () => {
+    exportToastHovering = false;
+    if (!exportToastEl.classList.contains("hidden")) {
+      scheduleExportToastDismiss(2800);
+    }
+  });
+  document.getElementById("btnExportToastAction")?.addEventListener("click", () => {
+    if (exportToastActionHandler) {
+      exportToastActionHandler();
+    }
+  });
+  document.getElementById("btnExportToastClose")?.addEventListener("click", () => {
+    hideExportToast();
+  });
+
+  const presentExportSaved = (opts: {
+    savedFilename: string;
+    savedPath?: string;
+    folderName?: string;
+    revealed?: boolean;
+    chromeDownloadId?: number;
+  }) => {
+    const plat = currentExportPlatform();
+    const folderLabel = extractFolderLabelFromPath(opts.savedPath, opts.folderName);
+    const canReveal = Boolean(opts.savedPath || typeof opts.chromeDownloadId === "number");
+    const revealedSuffix = opts.revealed
+      ? plat === "darwin"
+        ? " · 已在 Finder 中打开"
+        : " · 已打开所在文件夹"
+      : "";
+    const detail = opts.savedPath
+      ? `已保存至「${folderLabel}」文件夹${revealedSuffix}`
+      : `已保存至浏览器默认「${folderLabel}」文件夹`;
+
+    showExportToast({
+      kind: "success",
+      title: `已导出：${opts.savedFilename}`,
+      detail,
+      actionLabel: canReveal ? getRevealButtonLabel(plat) : undefined,
+      onAction: canReveal
+        ? () => {
+            void revealExportedTarget({
+              path: opts.savedPath,
+              chromeDownloadId: opts.chromeDownloadId,
+            });
+          }
+        : undefined,
+      durationMs: 7500,
+    });
+  };
 
   const saveTextExport = async (content: string, filename: string, mimeType: string) => {
     if (isNativeMacApp()) {
       try {
-        const res = await nativeSaveFile({ filename, textContent: content });
-        if (res.saved) {
-          setStatus(`✅ 已保存至 ${res.path || filename}`, "success");
+        const res = await nativeSaveFile({
+          filename,
+          textContent: content,
+          directToDownloads: true,
+          autoReveal: true,
+        });
+        if (!res.saved) {
+          showExportToast({
+            kind: "info",
+            title: "已取消导出",
+            detail: `未保存「${filename}」`,
+            durationMs: 4200,
+          });
+          return;
         }
+        let revealed = Boolean(res.revealed);
+        if (!revealed && res.path && lastServerHealth?.status === "ok") {
+          revealed = await localRevealFile(settings.localServerUrl, res.path);
+        }
+        presentExportSaved({
+          savedFilename: res.filename || extractFilenameFromPath(res.path, filename),
+          savedPath: res.path,
+          folderName: res.folderName,
+          revealed,
+        });
       } catch (err) {
-        setStatus(`导出失败：${err instanceof Error ? err.message : String(err)}`, "error");
+        showExportToast({
+          kind: "error",
+          title: "导出失败",
+          detail: err instanceof Error ? err.message : String(err),
+          durationMs: 8500,
+        });
       }
       return;
     }
-    triggerDownload(content, filename, mimeType);
+
+    try {
+      const extDl = await triggerChromeExtensionDownload(content, filename, mimeType);
+      if (extDl) {
+        presentExportSaved({
+          savedFilename: filename,
+          folderName: "下载",
+          chromeDownloadId: extDl.downloadId,
+        });
+        return;
+      }
+      triggerDownload(content, filename, mimeType);
+      presentExportSaved({ savedFilename: filename, folderName: "下载" });
+    } catch (err) {
+      showExportToast({
+        kind: "error",
+        title: "导出失败",
+        detail: err instanceof Error ? err.message : String(err),
+        durationMs: 8500,
+      });
+    }
   };
 
   $("btnDlMd").addEventListener("click", () => {
     if (!currentMeeting) return;
+    telemetry.track("export_clicked", { format: "md" });
     saveTextExport(
       exportToMarkdown(currentMeeting),
       `${sanitizeFilename(currentMeeting.title)}_纪要逐字稿.md`,
@@ -2839,6 +3791,7 @@ async function initStudio(): Promise<void> {
 
   $("btnDlTxt").addEventListener("click", () => {
     if (!currentMeeting) return;
+    telemetry.track("export_clicked", { format: "txt" });
     saveTextExport(
       exportToTxt(currentMeeting),
       `${sanitizeFilename(currentMeeting.title)}_逐字稿.txt`,
@@ -2848,6 +3801,7 @@ async function initStudio(): Promise<void> {
 
   $("btnDlSrt").addEventListener("click", () => {
     if (!currentMeeting) return;
+    telemetry.track("export_clicked", { format: "srt" });
     saveTextExport(
       exportToSrt(currentMeeting),
       `${sanitizeFilename(currentMeeting.title)}.srt`,
@@ -2857,6 +3811,7 @@ async function initStudio(): Promise<void> {
 
   $("btnDlJson").addEventListener("click", () => {
     if (!currentMeeting) return;
+    telemetry.track("export_clicked", { format: "json" });
     saveTextExport(
       exportToJson(currentMeeting),
       `${sanitizeFilename(currentMeeting.title)}.json`,
@@ -2869,6 +3824,7 @@ async function initStudio(): Promise<void> {
     const text = exportSummaryForWechat(currentMeeting);
     const ok = await copyTextToClipboard(text);
     if (ok) {
+      telemetry.track("export_clicked", { format: "wechat_summary" });
       const btn = $("btnCopyWechat") as HTMLButtonElement;
       const orig = btn.textContent || "💬 复制微信纪要";
       btn.textContent = "✅ 已复制微信纪要";
@@ -2884,6 +3840,7 @@ async function initStudio(): Promise<void> {
   $("btnCopyMd").addEventListener("click", async () => {
     if (!currentMeeting) return;
     const ok = await copyTextToClipboard(exportToMarkdown(currentMeeting));
+    if (ok) telemetry.track("export_clicked", { format: "copy_all" });
     setStatus(
       ok ? "已复制完整 Markdown 会议纪要与逐字稿到剪贴板。" : "复制失败，请手动选中复制。",
       ok ? "success" : "error"
@@ -2892,36 +3849,137 @@ async function initStudio(): Promise<void> {
 
   $("btnDownloadAudio").addEventListener("click", async () => {
     if (!currentMeeting) return;
+    telemetry.track("export_clicked", { format: "wav" });
+    const wavFilename = `${sanitizeFilename(currentMeeting.title)}_录音.wav`;
+
     if (isNativeMacApp() && currentMeeting.nativeSessionId) {
       try {
         const res = await nativeSaveFile({
-          filename: `${sanitizeFilename(currentMeeting.title)}_录音.wav`,
+          filename: wavFilename,
           sessionId: currentMeeting.nativeSessionId,
+          directToDownloads: true,
+          autoReveal: true,
         });
-        if (res.saved) {
-          setStatus(`✅ 已保存至 ${res.path || "下载文件夹"}`, "success");
+        if (!res.saved) {
+          showExportToast({
+            kind: "info",
+            title: "已取消导出录音",
+            detail: `未保存「${wavFilename}」`,
+            durationMs: 4200,
+          });
+          return;
         }
+        let revealed = Boolean(res.revealed);
+        if (!revealed && res.path && lastServerHealth?.status === "ok") {
+          revealed = await localRevealFile(settings.localServerUrl, res.path);
+        }
+        presentExportSaved({
+          savedFilename: res.filename || extractFilenameFromPath(res.path, wavFilename),
+          savedPath: res.path,
+          folderName: res.folderName,
+          revealed,
+        });
       } catch (err) {
-        setStatus(`导出录音失败：${err instanceof Error ? err.message : String(err)}`, "error");
+        showExportToast({
+          kind: "error",
+          title: "导出录音失败",
+          detail: err instanceof Error ? err.message : String(err),
+          durationMs: 8500,
+        });
       }
       return;
     }
-    if (currentMeeting.audioUrl) {
-      const base = settings.localServerUrl.replace(/\/$/, "");
-      const url = currentMeeting.audioUrl.startsWith("http")
-        ? currentMeeting.audioUrl
-        : `${base}${currentMeeting.audioUrl}`;
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${sanitizeFilename(currentMeeting.title)}_录音.wav`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      return;
+
+    try {
+      let audioBlob = currentMeeting.audioBlob || currentMeeting.remoteBlob || currentMeeting.micBlob;
+      let audioFilename = `${sanitizeFilename(currentMeeting.title)}_录音.webm`;
+
+      if (!audioBlob && currentMeeting.audioUrl) {
+        const base = settings.localServerUrl.replace(/\/$/, "");
+        const url = currentMeeting.audioUrl.startsWith("http")
+          ? currentMeeting.audioUrl
+          : `${base}${currentMeeting.audioUrl}`;
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`读取原始录音失败 (HTTP ${resp.status})`);
+        audioBlob = await resp.blob();
+        audioFilename = wavFilename;
+      } else if (audioBlob && audioBlob.type.includes("wav")) {
+        audioFilename = wavFilename;
+      }
+
+      if (!audioBlob) {
+        showExportToast({
+          kind: "error",
+          title: "无法导出录音",
+          detail: "当前会议记录未附带原始音频文件",
+          durationMs: 6500,
+        });
+        return;
+      }
+
+      if (isNativeMacApp()) {
+        const base64Content = await blobToBase64(audioBlob);
+        let res;
+        try {
+          res = await nativeSaveFile({
+            filename: audioFilename,
+            base64Content,
+            directToDownloads: true,
+            autoReveal: true,
+          });
+        } catch (nativeErr) {
+          // Compatibility fallback for older v0.4.8 shells without base64Content support
+          if (lastServerHealth?.status === "ok") {
+            res = await localExportFile(settings.localServerUrl, {
+              filename: audioFilename,
+              base64Content,
+              autoReveal: true,
+            });
+          } else {
+            throw nativeErr;
+          }
+        }
+        if (!res.saved) {
+          showExportToast({
+            kind: "info",
+            title: "已取消导出录音",
+            detail: `未保存「${audioFilename}」`,
+            durationMs: 4200,
+          });
+          return;
+        }
+        presentExportSaved({
+          savedFilename: res.filename || extractFilenameFromPath(res.path, audioFilename),
+          savedPath: res.path,
+          folderName: res.folderName,
+          revealed: Boolean(res.revealed),
+        });
+        return;
+      }
+
+      const extDl = await triggerChromeExtensionDownload(
+        audioBlob,
+        audioFilename,
+        audioBlob.type || "audio/webm"
+      );
+      if (extDl) {
+        presentExportSaved({
+          savedFilename: audioFilename,
+          folderName: "下载",
+          chromeDownloadId: extDl.downloadId,
+        });
+        return;
+      }
+      triggerDownload(audioBlob, audioFilename, audioBlob.type || "audio/webm");
+      presentExportSaved({ savedFilename: audioFilename, folderName: "下载" });
+    } catch (err) {
+      showExportToast({
+        kind: "error",
+        title: "导出录音失败",
+        detail: err instanceof Error ? err.message : String(err),
+        durationMs: 8500,
+      });
     }
-    const blob = currentMeeting.audioBlob || currentMeeting.remoteBlob || currentMeeting.micBlob;
-    if (!blob) return;
-    triggerDownload(blob, `${sanitizeFilename(currentMeeting.title)}_录音.webm`, blob.type);
   });
 
   // Highlight active transcript segment during playback
@@ -2965,14 +4023,21 @@ async function initStudio(): Promise<void> {
     const handleNativeEvent = async (evt: NativePushEvent) => {
       if (evt.type === "recorder_state") {
         nativeLatestElapsedSec = evt.elapsedSec;
+        if (typeof evt.activeMicName === "string") activeMicName = evt.activeMicName;
+        if (typeof evt.activeMicIsVirtual === "boolean") activeMicIsVirtual = evt.activeMicIsVirtual;
+        if (typeof evt.activeMicMuted === "boolean") activeMicMuted = evt.activeMicMuted;
+        updateMicDeviceHintUi();
         updateRecordingUiState(evt.isRecording, evt.isPaused);
         $("recTimer").textContent = formatMmSs(evt.elapsedSec);
         if (evt.isRecording) {
           nativeSessionId = evt.sessionId;
+          if (evt.micLevel > activeRecordPeakMic) activeRecordPeakMic = evt.micLevel;
+          if (evt.remoteLevel > activeRecordPeakRemote) activeRecordPeakRemote = evt.remoteLevel;
           $("micMeterFill").style.width = `${Math.round(evt.micLevel * 100)}%`;
           $("remoteMeterFill").style.width = `${Math.round(evt.remoteLevel * 100)}%`;
-          $("micDbText").textContent = evt.micLevel > 0.05 ? "有声" : "安静";
-          $("remoteDbText").textContent = evt.remoteLevel > 0.05 ? "有声" : "安静";
+          $("micDbText").textContent = evt.micLevel > 0.06 ? "有声" : "安静";
+          $("remoteDbText").textContent = evt.remoteLevel > 0.06 ? "有声" : "安静";
+          evaluateLowMicAlert(evt.elapsedSec, evt.micLevel, evt.isPaused);
         } else {
           $("micMeterFill").style.width = "0%";
           $("remoteMeterFill").style.width = "0%";
@@ -2986,6 +4051,14 @@ async function initStudio(): Promise<void> {
         return;
       }
       if (evt.type === "recording_started") {
+        activeRecordTrigger =
+          currentTmState === "in_meeting" && ($("autoRecordChk") as HTMLInputElement).checked
+            ? "auto_tm"
+            : getNativePlatform() === "win32"
+            ? "tray"
+            : "menubar";
+        activeRecordPeakMic = 0;
+        activeRecordPeakRemote = 0;
         ($("meetingTitle") as HTMLInputElement).value = evt.title;
         ($("captureMode") as HTMLSelectElement).value = evt.mode;
         nativeSessionId = evt.sessionId;
@@ -2996,7 +4069,12 @@ async function initStudio(): Promise<void> {
         updateRecordingUiState(true, false);
         updateTencentMeetingUi(currentTmState, ($("autoRecordChk") as HTMLInputElement).checked);
         startNativeLivePolling(evt.sessionId);
-        setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 会议系统音频，零录屏）...", "success");
+        telemetry.track("record_start", {
+          mode: evt.mode,
+          trigger: activeRecordTrigger,
+          live_mode: settings.liveTranscribeEnabled,
+        });
+        setStatus("🔴 正在本机纯音频直录中（我的麦克风 + 腾讯会议系统音，零录屏）...", "success");
         return;
       }
       if (evt.type === "recording_stopped") {
@@ -3006,6 +4084,16 @@ async function initStudio(): Promise<void> {
         updateRecordingUiState(false, false);
         updateTencentMeetingUi(currentTmState, ($("autoRecordChk") as HTMLInputElement).checked);
         $("livePreviewCard").classList.add("hidden");
+        const micSilent = (evt.mode === "dual" || evt.mode === "mic_only") && activeRecordPeakMic < 0.015;
+        const remoteSilent = (evt.mode === "dual" || evt.mode === "system_only") && activeRecordPeakRemote < 0.015;
+        telemetry.track("record_stop", {
+          mode: evt.mode,
+          trigger: activeRecordTrigger,
+          elapsed_sec: evt.durationSec,
+          mic_silent: micSilent,
+          remote_silent: remoteSilent,
+          silent_warning: evt.durationSec >= 8 && (micSilent || remoteSilent),
+        });
         await processAndSaveNativeResult(evt);
         return;
       }
@@ -3014,6 +4102,15 @@ async function initStudio(): Promise<void> {
         nativeSessionId = null;
         updateRecordingUiState(false, false);
         updateTencentMeetingUi(currentTmState, ($("autoRecordChk") as HTMLInputElement).checked);
+        telemetry.track(
+          "transcribe_failed",
+          {
+            stage: "recording",
+            error_code: classifySafeErrorCode(evt.message),
+            permission_error: classifySafeErrorCode(evt.message) === "permission_denied",
+          },
+          true
+        );
         setStatus(`❌ 录音异常：${evt.message}`, "error");
         return;
       }
@@ -3026,6 +4123,19 @@ async function initStudio(): Promise<void> {
       }
       if (evt.type === "local_engine_state") {
         renderLocalEngineGuide(evt);
+        return;
+      }
+      if (evt.type === "web_ui_updated") {
+        if (!isAppBusyWithMeeting()) {
+          showExportToast({
+            kind: "info",
+            title: "工作台界面已同步到最新版",
+            detail: "点击右侧按钮立即刷新，即可体验最新功能与体验优化",
+            actionLabel: "立即刷新",
+            onAction: () => window.location.reload(),
+            durationMs: 12000,
+          });
+        }
       }
     };
 
@@ -3035,7 +4145,14 @@ async function initStudio(): Promise<void> {
 
     try {
       const status = await nativeGetStatus();
+      telemetry.configure({
+        appVersion: status.appVersion || "",
+      });
       updateRecordingUiState(status.isRecording, status.isPaused);
+      if (typeof status.activeMicName === "string") activeMicName = status.activeMicName;
+      if (typeof status.activeMicIsVirtual === "boolean") activeMicIsVirtual = status.activeMicIsVirtual;
+      if (typeof status.activeMicMuted === "boolean") activeMicMuted = status.activeMicMuted;
+      void refreshNativeAudioInputs();
       updateTencentMeetingUi(status.tencentMeetingState, status.autoRecord);
       if (status.updateState) {
         renderNativeUpdateUi(status.updateState);
@@ -3043,6 +4160,14 @@ async function initStudio(): Promise<void> {
       if (status.localEngineState) {
         renderLocalEngineGuide(status.localEngineState);
       }
+      telemetry.track("studio_open", {
+        has_local_engine: Boolean(status.localEngineState?.runtimeInstalled),
+        model_cached: Boolean(status.localEngineState?.modelCached),
+        live_mode: settings.liveTranscribeEnabled,
+        auto_record: Boolean(status.autoRecord),
+        theme: document.documentElement.dataset.theme || "dark",
+        accent: document.documentElement.dataset.accent || "emerald",
+      });
       if (status.isRecording && status.sessionId) {
         nativeSessionId = status.sessionId;
         nativeLatestElapsedSec = status.elapsedSec;
@@ -3059,6 +4184,13 @@ async function initStudio(): Promise<void> {
     }
   } else {
     clearWorkspaceView("idle");
+    telemetry.track("studio_open", {
+      has_local_engine: Boolean(lastServerHealth?.status === "ok"),
+      model_cached: Boolean(lastServerHealth?.localModelCached),
+      live_mode: settings.liveTranscribeEnabled,
+      theme: document.documentElement.dataset.theme || "dark",
+      accent: document.documentElement.dataset.accent || "emerald",
+    });
   }
 
   // Deep link: studio.html?open=<sessionId> opens a saved meeting directly

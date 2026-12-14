@@ -45,7 +45,8 @@ final class LocalWebServer {
 
     /// Sync latest studio.html and its referenced ./assets/* files from cloud hub into local web-cache.
     /// Runs bounded by `timeout` so app startup stays snappy (<1.5s) and works seamlessly offline.
-    func syncFromCloud(studioRemoteURL: URL, timeout: TimeInterval = 1.8, completion: @escaping () -> Void) {
+    /// `completion` receives `didChange == true` when `studio.html` actually updated compared to prior local cache.
+    func syncFromCloud(studioRemoteURL: URL, timeout: TimeInterval = 1.8, completion: @escaping (Bool) -> Void) {
         let baseDirURL = studioRemoteURL.deletingLastPathComponent()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
@@ -56,18 +57,25 @@ final class LocalWebServer {
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
         var didFinish = false
-        let finishOnce: () -> Void = {
+        let finishOnce: (Bool) -> Void = { changed in
             DispatchQueue.main.async {
                 guard !didFinish else { return }
                 didFinish = true
-                completion()
+                completion(changed)
             }
         }
 
         // Hard deadline guard so slow networks never stall UI launch
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 0.4) {
-            finishOnce()
+            finishOnce(false)
         }
+
+        let previousHtmlData: Data? = {
+            if let root = self.activeRootDir {
+                return try? Data(contentsOf: root.appendingPathComponent("studio.html"))
+            }
+            return nil
+        }()
 
         session.dataTask(with: req) { [weak self] data, response, _ in
             guard let self,
@@ -77,10 +85,11 @@ final class LocalWebServer {
                   let html = String(data: data, encoding: .utf8),
                   html.contains("studio") else {
                 session.finishTasksAndInvalidate()
-                finishOnce()
+                finishOnce(false)
                 return
             }
 
+            let htmlChanged = (previousHtmlData == nil) || (previousHtmlData != data)
             let assetRelPaths = Self.extractRelativeAssets(from: html)
             let fm = FileManager.default
             let stageDir = fm.temporaryDirectory.appendingPathComponent("ms_web_sync_\(UUID().uuidString)", isDirectory: true)
@@ -90,7 +99,7 @@ final class LocalWebServer {
             } catch {
                 try? fm.removeItem(at: stageDir)
                 session.finishTasksAndInvalidate()
-                finishOnce()
+                finishOnce(false)
                 return
             }
 
@@ -135,10 +144,11 @@ final class LocalWebServer {
             }
 
             group.notify(queue: DispatchQueue.global(qos: .utility)) {
+                var swapped = false
                 defer {
                     try? fm.removeItem(at: stageDir)
                     session.finishTasksAndInvalidate()
-                    finishOnce()
+                    finishOnce(swapped && htmlChanged)
                 }
                 guard allAssetsOk else { return }
                 do {
@@ -150,6 +160,7 @@ final class LocalWebServer {
                     }
                     try fm.moveItem(at: stageDir, to: self.cacheDir)
                     try? fm.removeItem(at: backupDir)
+                    swapped = true
                 } catch {
                     // Preserve existing cache on swap error
                 }

@@ -190,3 +190,116 @@ export function triggerDownload(
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
+
+export type ExportPlatform = "darwin" | "win32" | "chrome" | "web";
+
+export function getRevealButtonLabel(platform: ExportPlatform): string {
+  if (platform === "darwin") return "在 Finder 中显示";
+  if (platform === "win32") return "打开所在文件夹";
+  return "打开下载文件夹";
+}
+
+export function extractFilenameFromPath(filePath?: string | null, fallback = ""): string {
+  if (!filePath) return fallback;
+  const normalized = filePath.replace(/\\/g, "/");
+  const parts = normalized.split("/").filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : fallback;
+}
+
+export function extractFolderLabelFromPath(
+  filePath?: string | null,
+  explicitFolderName?: string | null
+): string {
+  if (explicitFolderName && explicitFolderName.trim()) {
+    return explicitFolderName.trim();
+  }
+  if (!filePath) return "下载";
+  const normalized = filePath.replace(/\\/g, "/");
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length < 2) return "下载";
+  const parent = parts[parts.length - 2];
+  if (parent.toLowerCase() === "downloads") return "下载";
+  return parent;
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+interface ChromeDownloadsApi {
+  download?: (
+    options: { url: string; filename?: string; saveAs?: boolean; conflictAction?: string },
+    callback: (downloadId?: number) => void
+  ) => void;
+  show?: (downloadId: number) => void;
+  showDefaultFolder?: () => void;
+}
+
+function getChromeDownloadsApi(): ChromeDownloadsApi | null {
+  const g = globalThis as unknown as { chrome?: { downloads?: ChromeDownloadsApi; runtime?: { lastError?: { message?: string } } } };
+  if (g.chrome?.downloads && typeof g.chrome.downloads.download === "function") {
+    return g.chrome.downloads;
+  }
+  return null;
+}
+
+export function triggerChromeExtensionDownload(
+  content: string | Blob,
+  filename: string,
+  mimeType = "text/plain;charset=utf-8"
+): Promise<{ downloadId: number } | null> {
+  const api = getChromeDownloadsApi();
+  if (!api?.download) return Promise.resolve(null);
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  return new Promise((resolve, reject) => {
+    try {
+      api.download!(
+        { url, filename, saveAs: false, conflictAction: "uniquify" },
+        (downloadId) => {
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          const g = globalThis as unknown as { chrome?: { runtime?: { lastError?: { message?: string } } } };
+          const lastErr = g.chrome?.runtime?.lastError?.message;
+          if (lastErr) {
+            reject(new Error(lastErr));
+            return;
+          }
+          if (typeof downloadId === "number" && downloadId > 0) {
+            resolve({ downloadId });
+          } else {
+            resolve(null);
+          }
+        }
+      );
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      reject(err);
+    }
+  });
+}
+
+export function revealChromeDownload(downloadId?: number | null): boolean {
+  const api = getChromeDownloadsApi();
+  if (!api) return false;
+  try {
+    if (typeof downloadId === "number" && downloadId > 0 && typeof api.show === "function") {
+      api.show(downloadId);
+      return true;
+    }
+    if (typeof api.showDefaultFolder === "function") {
+      api.showDefaultFolder();
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}

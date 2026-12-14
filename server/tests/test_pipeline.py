@@ -1138,6 +1138,165 @@ def test_auto_upgrade_legacy_history_and_voiceprints_to_campp(tmp_path: Path, mo
     assert vps[0]["model"] == "campplus-192"
 
 
+def test_health_and_pipeline_expose_telemetry_meta(tmp_path: Path, monkeypatch) -> None:
+    store = VoiceprintStore(tmp_path / "voiceprints.json")
+    monkeypatch.setattr(main_mod, "RECORDINGS_DIR", tmp_path / "recordings")
+    monkeypatch.setattr(main_mod, "voiceprint_store", store)
+
+    # Synthesize a remote voice and enroll it into voiceprint_store so vpAutoHitCount >= 1
+    rem_voice = _synth_voice(2.4, f0_hz=180.0, formant_hz=1250.0, amplitude=0.30)
+    emb = extract_speaker_embedding(rem_voice, sr=SAMPLE_RATE)
+    store.upsert_voiceprint("张三", [float(x) for x in emb], updated_at="2026-12-14T00:00:00Z")
+
+    sid = "rec_tel_meta_01"
+    sdir = tmp_path / "recordings" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    write_wav_float32(sdir / "remote.wav", rem_voice)
+    write_wav_float32(sdir / "mixed.wav", rem_voice)
+
+    def fake_transcribe(_wav_path: Path, **_kwargs):
+        return [{"start": 0.0, "end": 2.3, "text": "大家好我们同步下进度"}]
+
+    monkeypatch.setattr(main_mod, "transcribe_track_local", fake_transcribe)
+
+    with TestClient(main_mod.app) as client:
+        h = client.get("/health")
+        assert h.status_code == 200
+        hdata = h.json()
+        assert hdata["engineDetail"] in ("mlx-whisper", "faster-whisper-cuda", "faster-whisper-cpu")
+
+        res = client.post(
+            "/api/meetings/process-native",
+            json={
+                "sessionId": sid,
+                "title": "遥测验证会议",
+                "mode": "system_only",
+                "language": "zh",
+                "expectedSpeakers": 1,
+                "myName": "我",
+            },
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        meta = body.get("telemetryMeta")
+        assert isinstance(meta, dict)
+        assert meta["engine"] in ("mlx-whisper", "faster-whisper-cuda", "faster-whisper-cpu")
+        assert meta["diarizerModel"] in ("campplus-192", "mfcc-74")
+        assert meta["audioSec"] >= 2.0
+        assert meta["transcribeElapsedSec"] > 0
+        assert meta["summaryElapsedSec"] > 0
+        assert meta["rtf"] >= 0
+        assert meta["vpAutoHitCount"] == 1
+
+
+def test_local_export_and_reveal_file_dedupe_and_security(tmp_path: Path, monkeypatch) -> None:
+    fake_dl = tmp_path / "Downloads"
+    outside = tmp_path / "Outside"
+    fake_dl.mkdir(parents=True, exist_ok=True)
+    outside.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("MEETING_SCRIBE_DOWNLOADS_DIR", str(fake_dl))
+    revealed_calls: list[str] = []
+    monkeypatch.setattr(main_mod, "_reveal_path_in_os", lambda p: (revealed_calls.append(str(p)) or True))
+    with main_mod._EXPORTED_PATHS_LOCK:
+        main_mod._EXPORTED_PATHS.clear()
+
+    with TestClient(main_mod.app, client=("127.0.0.1", 50000)) as client:
+        # 1. Positive: export dedupe + autoReveal
+        r1 = client.post(
+            "/api/local/export-file",
+            json={"filename": "复盘会议_纪要.md", "textContent": "# 第一份", "autoReveal": True},
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["saved"] is True
+        assert d1["filename"] == "复盘会议_纪要.md"
+        assert d1["folderName"] == "下载"
+        assert d1["revealed"] is True
+        assert Path(d1["path"]).read_text(encoding="utf-8") == "# 第一份"
+        assert len(revealed_calls) == 1
+
+        r2 = client.post(
+            "/api/local/export-file",
+            json={"filename": "复盘会议_纪要.md", "textContent": "# 第二份", "autoReveal": False},
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["filename"] == "复盘会议_纪要 (1).md"
+        assert d2["revealed"] is False
+        assert Path(d1["path"]).read_text(encoding="utf-8") == "# 第一份"
+        assert Path(d2["path"]).read_text(encoding="utf-8") == "# 第二份"
+
+        # 2. Negative: path traversal in filename stays trapped inside Downloads
+        r_evil = client.post(
+            "/api/local/export-file",
+            json={"filename": "../../.ssh/authorized_keys", "textContent": "nope", "autoReveal": False},
+        )
+        assert r_evil.status_code == 200
+        d_evil = r_evil.json()
+        assert Path(d_evil["path"]).parent.resolve() == fake_dl.resolve()
+        assert d_evil["filename"] == "authorized_keys"
+
+        # 3. Negative: invalid sessionId rejected, missing content rejected
+        assert client.post("/api/local/export-file", json={"filename": "a.wav", "sessionId": "../evil"}).status_code == 400
+        assert client.post("/api/local/export-file", json={"filename": "empty.md"}).status_code == 400
+
+        # 4. Positive: reveal allowed exported file
+        rev_ok = client.post("/api/local/reveal-file", json={"path": d2["path"]})
+        assert rev_ok.status_code == 200
+        assert rev_ok.json()["revealed"] is True
+        assert len(revealed_calls) == 2
+
+        # 5. Negative: traversal, outside file, and symlink escape all rejected with 403
+        secret = outside / "secret.txt"
+        secret.write_text("top-secret", encoding="utf-8")
+        symlink_escape = fake_dl / "escape.txt"
+        symlink_escape.symlink_to(secret)
+
+        assert client.post("/api/local/reveal-file", json={"path": str(secret)}).status_code == 403
+        assert client.post("/api/local/reveal-file", json={"path": f"{fake_dl}/../Outside/secret.txt"}).status_code == 403
+        assert client.post("/api/local/reveal-file", json={"path": str(symlink_escape)}).status_code == 403
+        assert client.post("/api/local/reveal-file", json={"path": "/etc/hosts"}).status_code == 403
+
+    # 6. Negative: non-loopback client forbidden
+    with TestClient(main_mod.app, client=("192.168.1.99", 50000)) as remote_client:
+        assert remote_client.post("/api/local/reveal-file", json={"path": d1["path"]}).status_code == 403
+
+
+def test_low_gain_mic_normalization_and_snr_adaptive_vad() -> None:
+    from app.audio_utils import normalize_low_gain_speech
+
+    # 1. Positive: replicate exact 18:16 quiet high-SNR mic profile (peak ~0.02, rms ~0.0025, noise ~0.00007)
+    rng = np.random.default_rng(42)
+    quiet_noise = (rng.normal(0.0, 0.00007, size=SAMPLE_RATE * 6)).astype(np.float32)
+    quiet_speech = _synth_voice(2.0, f0_hz=150.0, formant_hz=950.0, amplitude=0.012)
+    low_gain_track = quiet_noise.copy()
+    low_gain_track[SAMPLE_RATE * 2 : SAMPLE_RATE * 4] += quiet_speech
+
+    assert detect_speech_activity(low_gain_track, sr=SAMPLE_RATE) is True
+    regs = extract_speech_regions(low_gain_track, sr=SAMPLE_RATE)
+    assert len(regs) >= 1
+    assert sum(e - s for s, e in regs) >= 1.5
+
+    boosted, gain = normalize_low_gain_speech(low_gain_track, sr=SAMPLE_RATE)
+    assert gain > 5.0
+    assert float(np.max(np.abs(boosted))) >= 0.25
+
+    # 2. Negative: pure digital silence and flat electronic hiss must NOT be amplified or trigger VAD
+    silence = np.zeros(SAMPLE_RATE * 3, dtype=np.float32)
+    _, g_sil = normalize_low_gain_speech(silence, sr=SAMPLE_RATE)
+    assert g_sil == 1.0
+    assert detect_speech_activity(silence, sr=SAMPLE_RATE) is False
+
+    flat_hiss = (rng.normal(0.0, 0.0003, size=SAMPLE_RATE * 3)).astype(np.float32)
+    _, g_hiss = normalize_low_gain_speech(flat_hiss, sr=SAMPLE_RATE)
+    assert g_hiss == 1.0
+    assert detect_speech_activity(flat_hiss, sr=SAMPLE_RATE) is False
+
+
+
+
+
 
 
 

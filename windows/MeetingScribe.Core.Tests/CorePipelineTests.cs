@@ -125,4 +125,103 @@ public class CorePipelineTests
             if (Directory.Exists(tmpCache)) Directory.Delete(tmpCache, recursive: true);
         }
     }
+
+    [Fact]
+    public void ExportFileHelperDeduplicatesAndBlocksTraversal()
+    {
+        var tmpRoot = Path.Combine(Path.GetTempPath(), $"ms_exp_test_{Guid.NewGuid():N}");
+        var fakeDl = Path.Combine(tmpRoot, "Downloads");
+        var outside = Path.Combine(tmpRoot, "Outside");
+        Directory.CreateDirectory(fakeDl);
+        Directory.CreateDirectory(outside);
+        try
+        {
+            // Positive: direct write + safe collision deduplication
+            var first = ExportFileHelper.AllocateUniquePath(fakeDl, "周例会_纪要.md");
+            Assert.Equal("周例会_纪要.md", Path.GetFileName(first));
+            File.WriteAllText(first, "# 1", new UTF8Encoding(false));
+
+            var second = ExportFileHelper.AllocateUniquePath(fakeDl, "周例会_纪要.md");
+            Assert.Equal("周例会_纪要 (1).md", Path.GetFileName(second));
+            File.WriteAllText(second, "# 2", new UTF8Encoding(false));
+            Assert.Equal("# 1", File.ReadAllText(first));
+
+            // Negative: path traversal filename cannot escape Downloads
+            var evil = ExportFileHelper.AllocateUniquePath(fakeDl, "../../.ssh/authorized_keys");
+            Assert.Equal(
+                Path.GetFullPath(fakeDl).TrimEnd(Path.DirectorySeparatorChar),
+                Path.GetFullPath(Path.GetDirectoryName(evil)!).TrimEnd(Path.DirectorySeparatorChar));
+            Assert.Equal("authorized_keys", Path.GetFileName(evil));
+
+            // Negative: sessionId traversal blocked
+            Assert.False(ExportFileHelper.IsValidSessionId("../etc"));
+            Assert.False(ExportFileHelper.IsValidSessionId("rec/123"));
+            Assert.True(ExportFileHelper.IsValidSessionId("rec_20261214_174000"));
+
+            // Positive + Negative: reveal validation + symlink escape blocking
+            Assert.NotNull(ExportFileHelper.ValidateRevealPath(first, fakeDl));
+            Assert.Null(ExportFileHelper.ValidateRevealPath(Path.Combine(fakeDl, "..", "Outside", "secret.txt"), fakeDl));
+
+            var outsideSecret = Path.Combine(outside, "secret.txt");
+            File.WriteAllText(outsideSecret, "secret", new UTF8Encoding(false));
+            Assert.Null(ExportFileHelper.ValidateRevealPath(outsideSecret, fakeDl));
+
+            var symlinkPath = Path.Combine(fakeDl, "escape.txt");
+            File.CreateSymbolicLink(symlinkPath, outsideSecret);
+            Assert.Null(ExportFileHelper.ValidateRevealPath(symlinkPath, fakeDl));
+
+            // Explicitly registered path (e.g. Save As) is allowed
+            ExportFileHelper.RegisterExportedPath(outsideSecret);
+            Assert.NotNull(ExportFileHelper.ValidateRevealPath(outsideSecret, fakeDl));
+        }
+        finally
+        {
+            ExportFileHelper.ClearRegisteredPathsForTesting();
+            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MicAutoGainBoostsQuietSpeechAndIgnoresSilence()
+    {
+        var agc = new MicAutoGainProcessor();
+        // Seed low headset noise floor (~0.00007)
+        var quietFloor = new float[2048];
+        Array.Fill(quietFloor, 0.00007f);
+        agc.Process(quietFloor);
+
+        var quiet = new float[2048];
+        for (var i = 0; i < quiet.Length; i++)
+        {
+            quiet[i] = 0.004f * MathF.Sin(2.0f * MathF.PI * 220.0f * i / 48000.0f);
+        }
+        float[] boosted = Array.Empty<float>();
+        for (var k = 0; k < 8; k++)
+        {
+            (boosted, _, _) = agc.Process(quiet);
+        }
+        float maxPeak = 0;
+        foreach (var v in boosted) maxPeak = MathF.Max(maxPeak, MathF.Abs(v));
+        Assert.True(maxPeak >= 0.03f, $"Expected AGC to boost quiet speech, got peak={maxPeak}");
+
+        var agcSilence = new MicAutoGainProcessor();
+        var nearSilence = new float[2048];
+        Array.Fill(nearSilence, 0.00005f);
+        var (_, _, silGain) = agcSilence.Process(nearSilence);
+        Assert.True(silGain <= 1.05f, $"AGC should not amplify silence, got gain={silGain}");
+
+        // Negative: steady office ambient room noise (~0.005) must not be pumped
+        var agcRoom = new MicAutoGainProcessor();
+        var roomNoise = new float[2048];
+        Array.Fill(roomNoise, 0.005f);
+        float roomGain = 1.0f;
+        for (var k = 0; k < 12; k++)
+        {
+            (_, _, roomGain) = agcRoom.Process(roomNoise);
+        }
+        Assert.True(roomGain <= 1.1f, $"AGC should not amplify steady room noise, got gain={roomGain}");
+
+        Assert.True(AudioMeterMath.RmsToMeterLevel(0.003f) >= 0.1f);
+        Assert.Equal(0f, AudioMeterMath.RmsToMeterLevel(0.0001f));
+    }
 }

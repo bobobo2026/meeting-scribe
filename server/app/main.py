@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ctypes
 import json
 import os
@@ -13,6 +14,7 @@ except ImportError:
     resource = None  # type: ignore[assignment]
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -60,6 +62,7 @@ from .transcriber import (
     get_default_model_repo,
     get_expected_model_size_mb,
     get_local_whisper_engine,
+    get_runtime_engine_tag,
     is_local_model_cached,
     is_whisper_model_loaded,
     release_whisper_memory,
@@ -87,7 +90,7 @@ async def _app_lifespan(_app: FastAPI):
         _cancel_all_active_jobs()
 
 
-app = FastAPI(title="Meeting Scribe - 本地语音转写与声纹纪要引擎", version="0.4.8", lifespan=_app_lifespan)
+app = FastAPI(title="腾讯会议纪要助手 - 本地语音转写与分析引擎", version="0.1.0", lifespan=_app_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -121,7 +124,7 @@ def _ensure_tmp_root() -> str:
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
 _MIGRATE_LOCK = threading.Lock()
-_GENERIC_SPEAKER_RE = re.compile(r"^(参会人\s*[A-Z0-9]+|远端参会人|腾讯会议参会人|未知发言人)$")
+_GENERIC_SPEAKER_RE = re.compile(r"^(参会人\s*[A-Z0-9]+|腾讯会议参会人|未知发言人)$")
 
 
 def _is_generic_speaker_label(name: str, my_name: str = "我") -> bool:
@@ -560,7 +563,7 @@ def _resolve_session_dir(session_id: str) -> Path:
 
 
 class ReanalyzeRequest(BaseModel):
-    title: str = "会议纪要"
+    title: str = "腾讯会议纪要"
     duration: float = 0.0
     segments: list[dict[str, Any]] = Field(default_factory=list)
     llmConfig: dict[str, str] | None = None
@@ -577,7 +580,7 @@ class VoiceprintSuggestRequest(BaseModel):
 
 class ProcessNativeRequest(BaseModel):
     sessionId: str
-    title: str = "会议纪要"
+    title: str = "腾讯会议纪要"
     mode: str = "dual"
     language: str = "zh"
     expectedSpeakers: int | None = None
@@ -606,7 +609,7 @@ class LiveNativeBatchRequest(BaseModel):
 
 class FinalizeLiveNativeRequest(BaseModel):
     sessionId: str
-    title: str = "会议纪要"
+    title: str = "腾讯会议纪要"
     mode: str = "dual"
     language: str = "zh"
     expectedSpeakers: int | None = None
@@ -794,6 +797,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "engine": get_local_whisper_engine(),
+        "engineDetail": get_runtime_engine_tag(),
         "modelRepo": active_repo,
         "localModelCached": cached,
         "resolvedModelPath": resolved_path,
@@ -821,6 +825,180 @@ async def shutdown_engine(request: Request) -> dict[str, Any]:
 
     threading.Thread(target=_delayed_exit, daemon=True).start()
     return {"shuttingDown": True}
+
+
+_EXPORTED_PATHS_LOCK = threading.Lock()
+_EXPORTED_PATHS: list[str] = []
+_MAX_EXPORTED_PATHS = 200
+
+
+def _default_downloads_dir() -> Path:
+    override = os.getenv("MEETING_SCRIBE_DOWNLOADS_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / "Downloads"
+
+
+def _sanitize_export_filename(raw: str, fallback: str = "会议纪要.md") -> str:
+    normalized = (raw or "").replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p]
+    leaf = parts[-1] if parts else ""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", leaf).strip().lstrip(".").strip()
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    if len(cleaned) > 120:
+        p = Path(cleaned)
+        ext = p.suffix
+        stem = p.stem
+        max_stem = max(16, 115 - len(ext))
+        cleaned = f"{stem[:max_stem]}{ext}" if ext else stem[:120]
+    return cleaned
+
+
+def _allocate_unique_download_path(directory: Path, filename: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    canon_dir = directory.resolve()
+    safe_name = _sanitize_export_filename(filename)
+    p = Path(safe_name)
+    stem = p.stem if p.suffix else safe_name
+    ext = p.suffix
+
+    candidate = (canon_dir / safe_name).resolve()
+    counter = 1
+    while candidate.exists() and counter < 1000:
+        next_name = f"{stem} ({counter}){ext}" if ext else f"{stem} ({counter})"
+        candidate = (canon_dir / next_name).resolve()
+        counter += 1
+    if candidate.exists():
+        ts = int(time.time())
+        next_name = f"{stem}_{ts}{ext}" if ext else f"{stem}_{ts}"
+        candidate = (canon_dir / next_name).resolve()
+
+    if candidate.parent != canon_dir:
+        raise HTTPException(status_code=400, detail="非法导出文件名")
+    return candidate
+
+
+def _register_exported_path(path: Path) -> None:
+    resolved = str(path.resolve())
+    with _EXPORTED_PATHS_LOCK:
+        if resolved in _EXPORTED_PATHS:
+            _EXPORTED_PATHS.remove(resolved)
+        _EXPORTED_PATHS.append(resolved)
+        if len(_EXPORTED_PATHS) > _MAX_EXPORTED_PATHS:
+            del _EXPORTED_PATHS[: len(_EXPORTED_PATHS) - _MAX_EXPORTED_PATHS]
+
+
+def _validate_reveal_path(raw_path: str, downloads_dir: Path | None = None) -> Path | None:
+    trimmed = (raw_path or "").strip()
+    if not trimmed or "\x00" in trimmed:
+        return None
+    segments = trimmed.replace("\\", "/").split("/")
+    if ".." in segments:
+        return None
+    candidate = Path(trimmed)
+    if not candidate.is_file():
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+
+    dl_dir = (downloads_dir or _default_downloads_dir()).resolve()
+    try:
+        resolved.relative_to(dl_dir)
+        return resolved
+    except ValueError:
+        pass
+
+    with _EXPORTED_PATHS_LOCK:
+        if str(resolved) in _EXPORTED_PATHS:
+            return resolved
+    return None
+
+
+def _reveal_path_in_os(target: Path) -> bool:
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer.exe", f"/select,{target}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        subprocess.Popen(["xdg-open", str(target.parent)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+class LocalExportFileRequest(BaseModel):
+    filename: str = "会议纪要.md"
+    textContent: str | None = None
+    base64Content: str | None = None
+    sessionId: str | None = None
+    autoReveal: bool = True
+
+
+class LocalRevealFileRequest(BaseModel):
+    path: str
+
+
+def _require_loopback(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="仅允许本机请求访问该接口")
+
+
+@app.post("/api/local/export-file")
+async def local_export_file(request: Request, payload: LocalExportFileRequest) -> dict[str, Any]:
+    _require_loopback(request)
+    downloads_dir = _default_downloads_dir()
+    dest = _allocate_unique_download_path(downloads_dir, payload.filename)
+
+    if payload.textContent is not None:
+        dest.write_text(payload.textContent, encoding="utf-8")
+    elif payload.base64Content:
+        try:
+            raw_bytes = base64.b64decode(payload.base64Content, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="导出文件内容编码无效")
+        dest.write_bytes(raw_bytes)
+    elif payload.sessionId:
+        session_dir = _resolve_session_dir(payload.sessionId)
+        src: Path | None = None
+        for name in ("mixed.wav", "remote.wav", "mic.wav"):
+            cand = session_dir / name
+            if cand.is_file():
+                src = cand
+                break
+        if src is None:
+            raise HTTPException(status_code=404, detail="未找到对应的录音文件")
+        shutil.copy2(src, dest)
+    else:
+        raise HTTPException(status_code=400, detail="缺少可导出的内容")
+
+    _register_exported_path(dest)
+    revealed = _reveal_path_in_os(dest) if payload.autoReveal else False
+    folder_name = "下载" if dest.parent.resolve() == downloads_dir.resolve() else (dest.parent.name or "下载")
+    return {
+        "saved": True,
+        "path": str(dest),
+        "filename": dest.name,
+        "folderName": folder_name,
+        "revealed": revealed,
+    }
+
+
+@app.post("/api/local/reveal-file")
+async def local_reveal_file(request: Request, payload: LocalRevealFileRequest) -> dict[str, Any]:
+    _require_loopback(request)
+    safe_target = _validate_reveal_path(payload.path)
+    if safe_target is None:
+        raise HTTPException(status_code=403, detail="不允许打开该路径：文件不存在或不在允许的导出目录中")
+    revealed = _reveal_path_in_os(safe_target)
+    if not revealed:
+        raise HTTPException(status_code=500, detail="打开文件夹失败")
+    return {"revealed": True, "path": str(safe_target)}
 
 
 _MODEL_DL_LOCK = threading.Lock()
@@ -1160,11 +1338,33 @@ async def transcribe_live_native_batch(payload: LiveNativeBatchRequest) -> dict[
     )
 
 
+def _count_voiceprint_auto_hits(embeddings_map: dict[str, Any], my_label: str) -> int:
+    """Count distinct non-generic speaker names auto-matched against saved voiceprints."""
+    if not embeddings_map:
+        return 0
+    known_names = {
+        str(vp.get("name", "")).strip()
+        for vp in voiceprint_store.list_voiceprints()
+        if str(vp.get("name", "")).strip()
+    }
+    if not known_names:
+        return 0
+    hits = 0
+    for spk in embeddings_map.keys():
+        name = str(spk or "").strip()
+        if not name or _is_generic_speaker_label(name, my_label):
+            continue
+        if name in known_names:
+            hits += 1
+    return hits
+
+
 async def _execute_finalize_live_native_job(
     job_id: str,
     payload: FinalizeLiveNativeRequest,
 ) -> None:
     try:
+        t_job_start = time.monotonic()
         session_dir = _resolve_session_dir(payload.sessionId)
         mic_path = session_dir / "mic.wav"
         remote_path = session_dir / "remote.wav"
@@ -1306,14 +1506,21 @@ async def _execute_finalize_live_native_job(
         )
 
         await _job_wait_or_cancel_async(job_id)
+        transcribe_elapsed_sec = round(max(0.01, time.monotonic() - t_job_start), 2)
+        t_sum_start = time.monotonic()
         analysis = await analyze_meeting(
             title=payload.title,
             segments=merged_segments,
             duration=total_dur,
             llm_config=payload.llmConfig,
         )
+        summary_elapsed_sec = round(max(0.01, time.monotonic() - t_sum_start), 2)
 
         speaker_embeddings = {**mic_embs, **remote_embs}
+        vp_embs_for_hits = {**(mic_embs if payload.mode == "mic_only" else {}), **remote_embs}
+        vp_auto_hits = _count_voiceprint_auto_hits(vp_embs_for_hits, my_label)
+        diarizer_model_tag = get_diarizer_backend_info().get("diarizerModel", "campplus-192")
+        rtf = round(transcribe_elapsed_sec / total_dur, 3) if total_dur > 0.5 else 0.0
         final_result = {
             "id": f"mtg-{payload.sessionId}",
             "title": payload.title,
@@ -1326,10 +1533,19 @@ async def _execute_finalize_live_native_job(
             "speakerStats": speaker_stats,
             "speakerEmbeddings": speaker_embeddings,
             "analysis": analysis,
-            "diarizerModel": get_diarizer_backend_info().get("diarizerModel", "campplus-192"),
+            "diarizerModel": diarizer_model_tag,
             "nativeSessionId": payload.sessionId,
             "audioUrl": f"/api/native-recordings/{payload.sessionId}/audio",
             "fastFinalized": True,
+            "telemetryMeta": {
+                "engine": get_runtime_engine_tag(),
+                "diarizerModel": diarizer_model_tag,
+                "audioSec": total_dur,
+                "transcribeElapsedSec": transcribe_elapsed_sec,
+                "summaryElapsedSec": summary_elapsed_sec,
+                "rtf": rtf,
+                "vpAutoHitCount": vp_auto_hits,
+            },
         }
         await asyncio.to_thread(_save_native_session_result, payload.sessionId, final_result)
         _update_job(
@@ -1438,6 +1654,7 @@ async def _run_wav_tracks_pipeline(
     remote_wav: Path | None,
     job_id: str | None = None,
 ) -> dict[str, Any]:
+    t_pipe_start = time.monotonic()
     use_remote_asr = bool(
         parsed_asr
         and parsed_asr.get("apiBase")
@@ -1619,7 +1836,7 @@ async def _run_wav_tracks_pipeline(
                 await _run_asr(
                     remote_wav,
                     stage="transcribing_remote",
-                    stage_label="正在转写远端会议音频（系统声道）",
+                    stage_label="正在转写「腾讯会议」（系统音频）",
                     pct_start=remote_pct_start,
                     pct_end=82,
                     base_segments_count=len(mic_segments),
@@ -1686,14 +1903,22 @@ async def _run_wav_tracks_pipeline(
         segmentsFound=len(merged_segments),
         detail=f"共合并 {len(merged_segments)} 段发言，正在提炼会议核心摘要、决议与待办行动项...",
     )
+    transcribe_elapsed_sec = round(max(0.01, time.monotonic() - t_pipe_start), 2)
+    t_sum_start = time.monotonic()
     analysis = await analyze_meeting(
         title=title,
         segments=merged_segments,
         duration=total_duration,
         llm_config=parsed_llm,
     )
+    summary_elapsed_sec = round(max(0.01, time.monotonic() - t_sum_start), 2)
 
     combined_embeddings = {**mic_embs, **remote_embs}
+    vp_embs_for_hits = {**(mic_embs if mode == "mic_only" else {}), **remote_embs}
+    vp_auto_hits = _count_voiceprint_auto_hits(vp_embs_for_hits, my_name.strip() or "我")
+    diarizer_model_tag = get_diarizer_backend_info().get("diarizerModel", "campplus-192")
+    engine_tag = "cloud" if use_remote_asr else get_runtime_engine_tag()
+    rtf = round(transcribe_elapsed_sec / total_duration, 3) if total_duration > 0.5 else 0.0
 
     return {
         "title": title,
@@ -1703,14 +1928,23 @@ async def _run_wav_tracks_pipeline(
         "segments": merged_segments,
         "speakerStats": speaker_stats,
         "speakerEmbeddings": combined_embeddings,
-        "diarizerModel": get_diarizer_backend_info().get("diarizerModel", "campplus-192"),
+        "diarizerModel": diarizer_model_tag,
         "analysis": analysis,
+        "telemetryMeta": {
+            "engine": engine_tag,
+            "diarizerModel": diarizer_model_tag,
+            "audioSec": total_duration,
+            "transcribeElapsedSec": transcribe_elapsed_sec,
+            "summaryElapsedSec": summary_elapsed_sec,
+            "rtf": rtf,
+            "vpAutoHitCount": vp_auto_hits,
+        },
     }
 
 
 @app.post("/api/meetings/process")
 async def process_meeting(
-    title: str = Form("会议纪要"),
+    title: str = Form("腾讯会议纪要"),
     mode: str = Form("dual"),
     language: str = Form("zh"),
     expected_speakers: int | None = Form(None),
@@ -2027,7 +2261,7 @@ async def _execute_upload_job(
 
 @app.post("/api/meetings/process/start")
 async def start_process_meeting(
-    title: str = Form("会议纪要"),
+    title: str = Form("腾讯会议纪要"),
     mode: str = Form("dual"),
     language: str = Form("zh"),
     expected_speakers: int | None = Form(None),
@@ -2182,7 +2416,7 @@ async def list_native_recordings() -> dict[str, Any]:
         m = re.match(r"^rec_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", d.name)
         if m:
             _, mo, da, hh, mi, _ = m.groups()
-            suggested_title = f"会议纪要_{int(mo)}月{int(da)}日_{hh}{mi}"
+            suggested_title = f"腾讯会议纪要_{int(mo)}月{int(da)}日_{hh}{mi}"
             time_str = f"{m.group(1)}-{mo}-{da} {hh}:{mi}"
         else:
             suggested_title = d.name

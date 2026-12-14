@@ -157,6 +157,116 @@ public sealed class Wav16kTrackWriter : IDisposable
     }
 }
 
+public static class AudioMeterMath
+{
+    public static float RmsToMeterLevel(float rms)
+    {
+        if (rms <= 0.001f)
+        {
+            return rms <= 0.0005f ? 0f : (rms - 0.0005f) / 0.0005f * 0.05f;
+        }
+        var db = 20.0f * MathF.Log10(MathF.Max(rms, 1e-6f));
+        var norm = (db + 56.0f) / 48.0f;
+        return Math.Clamp(norm, 0f, 1f);
+    }
+}
+
+/// <summary>
+/// Smooth speech-aware microphone auto-gain (AGC) with adaptive ambient noise floor and soft limiter.
+/// Boosts quiet high-SNR inputs (Bluetooth HFP / low-gain headsets / far-field mics) up to ~+23 dB
+/// while keeping steady room/fan noise unamplified (~1.0x) and never boosting pure silence.
+/// </summary>
+public sealed class MicAutoGainProcessor
+{
+    private float _currentGain = 1.0f;
+    private float _noiseFloorRms = 0.0005f;
+    private bool _initializedFloor;
+    private const float TargetRms = 0.095f;
+    private const float MaxGain = 14.0f;
+    private const float MinGain = 1.0f;
+
+    public (float[] Boosted, float RawPeak, float AppliedGain) Process(ReadOnlySpan<float> samples)
+    {
+        if (samples.IsEmpty)
+        {
+            return (Array.Empty<float>(), 0f, _currentGain);
+        }
+
+        double sumSq = 0;
+        float rawPeak = 0;
+        for (var i = 0; i < samples.Length; i++)
+        {
+            var s = samples[i];
+            sumSq += (double)s * s;
+            var a = MathF.Abs(s);
+            if (a > rawPeak) rawPeak = a;
+        }
+        var rms = (float)Math.Sqrt(sumSq / samples.Length);
+
+        if (!_initializedFloor)
+        {
+            _initializedFloor = true;
+            _noiseFloorRms = Math.Clamp(rms, 0.00005f, 0.015f);
+        }
+        else if (rms < _noiseFloorRms)
+        {
+            _noiseFloorRms = _noiseFloorRms * 0.85f + rms * 0.15f;
+        }
+        else if (rms < _noiseFloorRms * 2.8f)
+        {
+            _noiseFloorRms = _noiseFloorRms * 0.96f + rms * 0.04f;
+        }
+        else
+        {
+            _noiseFloorRms = _noiseFloorRms * 0.998f + rms * 0.002f;
+        }
+        _noiseFloorRms = Math.Clamp(_noiseFloorRms, 0.00005f, 0.015f);
+
+        var speechGate = MathF.Max(0.0008f, _noiseFloorRms * 3.0f);
+        var maxSafeGain = Math.Clamp(0.025f / MathF.Max(_noiseFloorRms, 0.0001f), MinGain, MaxGain);
+        if (rms >= speechGate)
+        {
+            var desiredByRms = TargetRms / MathF.Max(rms, 1e-5f);
+            var desiredByPeak = 0.82f / MathF.Max(rawPeak, 1e-5f);
+            var desired = Math.Clamp(MathF.Min(desiredByRms, desiredByPeak), MinGain, maxSafeGain);
+            _currentGain = desired < _currentGain
+                ? _currentGain * 0.45f + desired * 0.55f
+                : _currentGain * 0.72f + desired * 0.28f;
+        }
+        else if (rms < speechGate * 0.8f)
+        {
+            _currentGain = MinGain + (_currentGain - MinGain) * 0.992f;
+            if (_currentGain < MinGain + 0.01f) _currentGain = MinGain;
+        }
+
+        var gain = _currentGain;
+        var output = new float[samples.Length];
+        if (MathF.Abs(gain - 1.0f) < 0.02f)
+        {
+            samples.CopyTo(output);
+            return (output, rawPeak, 1.0f);
+        }
+
+        for (var i = 0; i < samples.Length; i++)
+        {
+            var v = samples[i] * gain;
+            if (v > 0.88f)
+            {
+                output[i] = 0.88f + 0.12f * MathF.Tanh((v - 0.88f) / 0.12f);
+            }
+            else if (v < -0.88f)
+            {
+                output[i] = -0.88f + 0.12f * MathF.Tanh((v + 0.88f) / 0.12f);
+            }
+            else
+            {
+                output[i] = v;
+            }
+        }
+        return (output, rawPeak, gain);
+    }
+}
+
 public sealed class LinearResamplerTo16k
 {
     private readonly double _step;
@@ -184,7 +294,7 @@ public sealed class LinearResamplerTo16k
             _buffer.Add(s);
         }
         var rms = (float)Math.Sqrt(sumSq / monoSamples.Length);
-        var level = Math.Min(1.0f, rms * 3.5f);
+        var level = AudioMeterMath.RmsToMeterLevel(rms);
 
         var estCount = (int)(_buffer.Count / Math.Max(0.1, _step)) + 2;
         var output = new List<short>(estCount);

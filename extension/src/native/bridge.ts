@@ -9,6 +9,7 @@ export type NativeUpdatePhase =
   | "available"
   | "downloading"
   | "verifying"
+  | "ready_to_restart"
   | "installing"
   | "error";
 
@@ -21,6 +22,8 @@ export interface NativeUpdateState {
   downloadProgress: number;
   message: string;
   feedUrl: string;
+  autoUpdateEnabled?: boolean;
+  readyVersion?: string;
 }
 
 export interface NativeLocalEngineState {
@@ -33,6 +36,25 @@ export interface NativeLocalEngineState {
   error?: string;
 }
 
+export interface NativeAudioInputDevice {
+  uid: string;
+  name: string;
+  isDefault: boolean;
+  isVirtual: boolean;
+  isMuted: boolean;
+  inputVolume: number;
+  sampleRate: number;
+}
+
+export interface NativeAudioInputsResult {
+  devices: NativeAudioInputDevice[];
+  selectedUid: string;
+  activeUid: string;
+  activeName: string;
+  activeIsVirtual: boolean;
+  activeMuted: boolean;
+}
+
 export interface NativeStatusResult {
   isRecording: boolean;
   isPaused: boolean;
@@ -40,6 +62,11 @@ export interface NativeStatusResult {
   mode: CaptureMode;
   title: string;
   elapsedSec: number;
+  activeMicName?: string;
+  activeMicUid?: string;
+  activeMicIsVirtual?: boolean;
+  activeMicMuted?: boolean;
+  selectedMicUid?: string;
   tencentMeetingState: TencentMeetingState;
   autoRecord: boolean;
   appVersion?: string;
@@ -66,6 +93,10 @@ export type NativePushEvent =
       elapsedSec: number;
       micLevel: number;
       remoteLevel: number;
+      activeMicName?: string;
+      activeMicUid?: string;
+      activeMicIsVirtual?: boolean;
+      activeMicMuted?: boolean;
     }
   | {
       type: "tencent_meeting_status";
@@ -94,7 +125,10 @@ export type NativePushEvent =
     } & NativeUpdateState)
   | ({
       type: "local_engine_state";
-    } & NativeLocalEngineState);
+    } & NativeLocalEngineState)
+  | {
+      type: "web_ui_updated";
+    };
 
 declare global {
   interface Window {
@@ -282,12 +316,37 @@ export function nativeSetAutoRecord(enabled: boolean): Promise<{ autoRecord: boo
   return callNative<{ autoRecord: boolean }>("setAutoRecord", { enabled });
 }
 
+export function nativeListAudioInputs(): Promise<NativeAudioInputsResult> {
+  return callNative<NativeAudioInputsResult>("listAudioInputs");
+}
+
+export function nativeSetAudioInput(uid: string): Promise<NativeAudioInputsResult> {
+  return callNative<NativeAudioInputsResult>("setAudioInput", { uid });
+}
+
+export interface NativeSaveFileResult {
+  saved: boolean;
+  cancelled?: boolean;
+  path?: string;
+  filename?: string;
+  folderName?: string;
+  revealed?: boolean;
+}
+
 export function nativeSaveFile(params: {
   filename: string;
   textContent?: string;
+  base64Content?: string;
   sessionId?: string;
-}): Promise<{ saved: boolean; path?: string }> {
-  return callNative<{ saved: boolean; path?: string }>("saveFile", params);
+  directToDownloads?: boolean;
+  saveAs?: boolean;
+  autoReveal?: boolean;
+}): Promise<NativeSaveFileResult> {
+  return callNative<NativeSaveFileResult>("saveFile", params);
+}
+
+export function nativeRevealInFolder(path: string): Promise<{ revealed: boolean }> {
+  return callNative<{ revealed: boolean }>("revealInFolder", { path });
 }
 
 export function nativeSetProcessingProgress(params: {
@@ -304,6 +363,14 @@ export function nativeCheckForUpdates(): Promise<NativeUpdateState> {
 
 export function nativeInstallUpdate(): Promise<{ started: boolean }> {
   return callNative<{ started: boolean }>("installUpdate");
+}
+
+export function nativeApplyStagedUpdate(): Promise<{ started: boolean }> {
+  return callNative<{ started: boolean }>("applyStagedUpdate");
+}
+
+export function nativeSetAutoUpdate(enabled: boolean): Promise<NativeUpdateState> {
+  return callNative<NativeUpdateState>("setAutoUpdate", { enabled });
 }
 
 export function nativeSetUpdateFeedUrl(feedUrl: string): Promise<NativeUpdateState> {

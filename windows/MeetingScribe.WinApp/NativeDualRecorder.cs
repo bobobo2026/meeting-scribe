@@ -1,6 +1,8 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using MeetingScribe.Core;
@@ -19,7 +21,11 @@ public sealed record RecorderStatusSnapshot(
     double ElapsedSec,
     float MicLevel,
     float RemoteLevel,
-    bool AutoStarted);
+    bool AutoStarted,
+    string ActiveMicName,
+    string ActiveMicUid,
+    bool ActiveMicIsVirtual,
+    bool ActiveMicMuted);
 
 public sealed record RecorderStopInfo(
     string SessionId,
@@ -63,6 +69,191 @@ public sealed class NativeDualRecorder : IDisposable
     private float _remoteLevel;
     private DateTime _lastMicUpdateUtc = DateTime.MinValue;
     private DateTime _lastRemoteUpdateUtc = DateTime.MinValue;
+    private string _preferredMicUid = LoadPreferredMicUid();
+    private string _activeMicName = string.Empty;
+    private string _activeMicUid = string.Empty;
+    private bool _activeMicIsVirtual;
+    private bool _activeMicMuted;
+
+    public string PreferredMicUid
+    {
+        get { lock (_stateLock) return _preferredMicUid; }
+    }
+
+    private static string LoadPreferredMicUid()
+    {
+        try
+        {
+            if (!File.Exists(AppPaths.PrefsPath)) return string.Empty;
+            using var doc = JsonDocument.Parse(File.ReadAllText(AppPaths.PrefsPath));
+            if (doc.RootElement.TryGetProperty("preferredMicUid", out var p) && p.ValueKind == JsonValueKind.String)
+            {
+                return (p.GetString() ?? string.Empty).Trim();
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    private static void SavePreferredMicUid(string uid)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppPaths.DataRoot);
+            Dictionary<string, object?> dict = new();
+            if (File.Exists(AppPaths.PrefsPath))
+            {
+                try { dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(File.ReadAllText(AppPaths.PrefsPath)) ?? new(); }
+                catch { }
+            }
+            if (string.IsNullOrWhiteSpace(uid)) dict.Remove("preferredMicUid");
+            else dict["preferredMicUid"] = uid.Trim();
+            File.WriteAllText(AppPaths.PrefsPath, JsonSerializer.Serialize(dict, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
+    }
+
+    private static bool IsVirtualMicName(string name)
+    {
+        var lower = name.ToLowerInvariant();
+        return lower.Contains("vb-audio") || lower.Contains("voicemeeter") || lower.Contains("virtual") || lower.Contains("cable output") || lower.Contains("blackhole");
+    }
+
+    public Dictionary<string, object?> ListAudioInputsPayload()
+    {
+        var items = new List<Dictionary<string, object?>>();
+        string defId = string.Empty;
+        string activeName = string.Empty;
+        string activeUid = string.Empty;
+        bool activeVirtual = false;
+        bool activeMuted = false;
+
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            try
+            {
+                using var defDev = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+                defId = defDev.ID;
+            }
+            catch
+            {
+                try
+                {
+                    using var defDev = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
+                    defId = defDev.ID;
+                }
+                catch { }
+            }
+
+            foreach (var dev in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
+            {
+                using (dev)
+                {
+                    bool muted = false;
+                    float vol = 1.0f;
+                    try
+                    {
+                        muted = dev.AudioEndpointVolume.Mute;
+                        vol = dev.AudioEndpointVolume.MasterVolumeLevelScalar;
+                    }
+                    catch { }
+                    var name = dev.FriendlyName ?? dev.ID;
+                    var isVirt = IsVirtualMicName(name);
+                    var isDef = string.Equals(dev.ID, defId, StringComparison.OrdinalIgnoreCase);
+                    items.Add(new Dictionary<string, object?>
+                    {
+                        ["uid"] = dev.ID,
+                        ["name"] = name,
+                        ["isDefault"] = isDef,
+                        ["isVirtual"] = isVirt,
+                        ["isMuted"] = muted,
+                        ["inputVolume"] = vol,
+                        ["sampleRate"] = 48000,
+                    });
+                }
+            }
+        }
+        catch { }
+
+        string selected;
+        lock (_stateLock)
+        {
+            selected = _preferredMicUid;
+            activeName = _activeMicName;
+            activeUid = _activeMicUid;
+            activeVirtual = _activeMicIsVirtual;
+            activeMuted = _activeMicMuted;
+        }
+
+        if (string.IsNullOrEmpty(activeName) && items.Count > 0)
+        {
+            var picked = (!string.IsNullOrEmpty(selected)
+                ? items.Find(i => string.Equals(i["uid"] as string, selected, StringComparison.OrdinalIgnoreCase))
+                : null)
+                ?? items.Find(i => (i["isDefault"] as bool?) == true)
+                ?? items[0];
+            activeName = picked["name"] as string ?? string.Empty;
+            activeUid = picked["uid"] as string ?? string.Empty;
+            activeVirtual = (picked["isVirtual"] as bool?) == true;
+            activeMuted = (picked["isMuted"] as bool?) == true;
+        }
+
+        return new Dictionary<string, object?>
+        {
+            ["devices"] = items,
+            ["selectedUid"] = selected,
+            ["activeUid"] = activeUid,
+            ["activeName"] = activeName,
+            ["activeIsVirtual"] = activeVirtual,
+            ["activeMuted"] = activeMuted,
+        };
+    }
+
+    public Dictionary<string, object?> SetPreferredMicDevice(string uid)
+    {
+        var clean = (uid ?? string.Empty).Trim();
+        bool needHotSwitch;
+        lock (_stateLock)
+        {
+            _preferredMicUid = clean;
+            needHotSwitch = _isRecording && (_mode == "dual" || _mode == "mic_only");
+        }
+        SavePreferredMicUid(clean);
+
+        if (needHotSwitch)
+        {
+            WasapiCapture? oldCap;
+            lock (_stateLock)
+            {
+                oldCap = _micCapture;
+                _micCapture = null;
+            }
+            SafeStopCapture(oldCap);
+            var (newCap, newRes) = CreateAndStartMicCapture();
+            lock (_stateLock)
+            {
+                if (_isRecording)
+                {
+                    _micCapture = newCap;
+                    _micResampler = newRes;
+                }
+                else
+                {
+                    SafeStopCapture(newCap);
+                }
+            }
+        }
+        else
+        {
+            lock (_stateLock)
+            {
+                _activeMicName = string.Empty;
+                _activeMicUid = string.Empty;
+            }
+        }
+        return ListAudioInputsPayload();
+    }
 
     public RecorderStatusSnapshot CurrentSnapshot()
     {
@@ -80,7 +271,11 @@ public sealed class NativeDualRecorder : IDisposable
                 ElapsedSec: ActiveElapsedLocked(now),
                 MicLevel: mLv,
                 RemoteLevel: rLv,
-                AutoStarted: _autoStarted);
+                AutoStarted: _autoStarted,
+                ActiveMicName: _activeMicName,
+                ActiveMicUid: _activeMicUid,
+                ActiveMicIsVirtual: _activeMicIsVirtual,
+                ActiveMicMuted: _activeMicMuted);
         }
     }
 
@@ -172,25 +367,54 @@ public sealed class NativeDualRecorder : IDisposable
     private (WasapiCapture Capture, LinearResamplerTo16k Resampler) CreateAndStartMicCapture()
     {
         using var enumerator = new MMDeviceEnumerator();
-        MMDevice device;
-        try
+        MMDevice? device = null;
+        var pref = PreferredMicUid;
+        if (!string.IsNullOrEmpty(pref))
         {
-            device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+            try
+            {
+                var cand = enumerator.GetDevice(pref);
+                if (cand != null && cand.State == DeviceState.Active)
+                {
+                    device = cand;
+                }
+            }
+            catch { }
         }
-        catch
+        if (device == null)
         {
-            device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
+            try
+            {
+                device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+            }
+            catch
+            {
+                device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
+            }
+        }
+
+        bool isMuted = false;
+        try { isMuted = device.AudioEndpointVolume.Mute; } catch { }
+        var devName = device.FriendlyName ?? device.ID;
+        lock (_stateLock)
+        {
+            _activeMicName = devName;
+            _activeMicUid = device.ID;
+            _activeMicIsVirtual = IsVirtualMicName(devName);
+            _activeMicMuted = isMuted;
         }
 
         var capture = new WasapiCapture(device);
         var fmt = capture.WaveFormat;
         var resampler = new LinearResamplerTo16k(fmt.SampleRate);
+        var agc = new MicAutoGainProcessor();
         capture.DataAvailable += (_, e) =>
         {
             if (e.BytesRecorded <= 0) return;
             var mono = ExtractMonoFloat(e.Buffer, e.BytesRecorded, fmt);
             if (mono.Length == 0) return;
-            var (pcm, level) = resampler.Process(mono);
+            var (boosted, _, _) = agc.Process(mono);
+            var (pcm, level) = resampler.Process(boosted);
             HandleTrackSamples("mic", pcm, level);
         };
         capture.RecordingStopped += (_, e) =>

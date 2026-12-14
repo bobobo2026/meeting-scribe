@@ -50,6 +50,7 @@ export interface ProcessMeetingInput {
 export interface HealthResponse {
   status: string;
   engine: string;
+  engineDetail?: string;
   modelRepo: string;
   localModelCached: boolean;
   resolvedModelPath: string;
@@ -1004,5 +1005,56 @@ export async function extractSpeakerEmbeddingFromNative(params: {
     return Array.isArray(data.embedding) && data.embedding.length > 0 ? data.embedding : null;
   } catch {
     return null;
+  }
+}
+
+export interface LocalExportFileResult {
+  saved: boolean;
+  path?: string;
+  filename?: string;
+  folderName?: string;
+  revealed?: boolean;
+}
+
+export async function localExportFile(
+  serverUrl: string,
+  params: {
+    filename: string;
+    textContent?: string;
+    base64Content?: string;
+    sessionId?: string;
+    autoReveal?: boolean;
+  }
+): Promise<LocalExportFileResult> {
+  const resp = await fetch(`${serverUrl.replace(/\/$/, "")}/api/local/export-file`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const errJson = (await resp.json()) as { detail?: string };
+      if (errJson?.detail) detail = errJson.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return (await resp.json()) as LocalExportFileResult;
+}
+
+export async function localRevealFile(serverUrl: string, filePath: string): Promise<boolean> {
+  try {
+    const resp = await fetch(`${serverUrl.replace(/\/$/, "")}/api/local/reveal-file`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: filePath }),
+    });
+    if (!resp.ok) return false;
+    const data = (await resp.json()) as { revealed?: boolean };
+    return Boolean(data.revealed);
+  } catch {
+    return false;
   }
 }

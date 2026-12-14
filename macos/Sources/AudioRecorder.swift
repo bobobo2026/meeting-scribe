@@ -151,6 +151,288 @@ final class Wav16kTrackWriter {
     }
 }
 
+func rmsToMeterLevel(_ rms: Float) -> Float {
+    // Perceptual logarithmic dB VU scale: <= -60 dB -> 0.0, -56 dB .. -8 dB -> 0.0 .. 1.0
+    if rms <= 0.001 {
+        return rms <= 0.0005 ? 0.0 : (rms - 0.0005) / 0.0005 * 0.05
+    }
+    let db = 20.0 * log10f(max(rms, 1e-6))
+    let norm = (db + 56.0) / 48.0
+    return max(0.0, min(1.0, norm))
+}
+
+/// Smooth speech-aware microphone auto-gain (AGC) with adaptive ambient noise floor & soft limiter.
+/// Boosts quiet high-SNR inputs (Bluetooth HFP / low-gain headsets / far-field mics) up to ~+23 dB
+/// while keeping steady room/fan noise unamplified (~1.0x) and never boosting pure silence.
+final class MicAutoGainProcessor {
+    private var currentGain: Float = 1.0
+    private var noiseFloorRms: Float = 0.0005
+    private var initializedFloor = false
+    private let targetRms: Float = 0.095
+    private let maxGain: Float = 14.0
+    private let minGain: Float = 1.0
+
+    func process(_ samples: [Float]) -> (boosted: [Float], rawPeak: Float, appliedGain: Float) {
+        guard !samples.isEmpty else { return ([], 0, currentGain) }
+        var sumSq: Float = 0
+        var rawPeak: Float = 0
+        for s in samples {
+            sumSq += s * s
+            let a = abs(s)
+            if a > rawPeak { rawPeak = a }
+        }
+        let rms = sqrtf(sumSq / Float(samples.count))
+
+        // Seed noise floor from initial input so steady ambient room noise (~0.004)
+        // isn't mistaken for quiet speech, while ultra-quiet headsets (~0.00007) still get full AGC.
+        if !initializedFloor {
+            initializedFloor = true
+            noiseFloorRms = max(0.00005, min(0.015, rms))
+        } else if rms < noiseFloorRms {
+            noiseFloorRms = noiseFloorRms * 0.85 + rms * 0.15
+        } else if rms < noiseFloorRms * 2.8 {
+            noiseFloorRms = noiseFloorRms * 0.96 + rms * 0.04
+        } else {
+            noiseFloorRms = noiseFloorRms * 0.998 + rms * 0.002
+        }
+        noiseFloorRms = max(0.00005, min(0.015, noiseFloorRms))
+
+        let speechGate = max(0.0008, noiseFloorRms * 3.0)
+        // Prevent amplified background floor from ever exceeding -32 dB (~0.025)
+        let maxSafeGain = max(minGain, min(maxGain, 0.025 / max(noiseFloorRms, 0.0001)))
+        if rms >= speechGate {
+            // Limit gain both by target speech RMS and peak headroom (avoid clipping)
+            let desiredByRms = targetRms / max(rms, 1e-5)
+            let desiredByPeak = 0.82 / max(rawPeak, 1e-5)
+            let desired = max(minGain, min(maxSafeGain, min(desiredByRms, desiredByPeak)))
+            if desired < currentGain {
+                // Fast downward attack so sudden loud speech never clips
+                currentGain = currentGain * 0.45 + desired * 0.55
+            } else {
+                // Smooth upward boost for quiet speakers
+                currentGain = currentGain * 0.72 + desired * 0.28
+            }
+        } else if rms < speechGate * 0.8 {
+            // Gently release toward 1.0 during non-speech (~3-5s hold) so room noise isn't pumped
+            currentGain = minGain + (currentGain - minGain) * 0.992
+            if currentGain < minGain + 0.01 { currentGain = minGain }
+        }
+
+        let gain = currentGain
+        if abs(gain - 1.0) < 0.02 {
+            return (samples, rawPeak, 1.0)
+        }
+
+        var out = [Float](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let v = samples[i] * gain
+            // Soft-knee limiter above 0.88 prevents harsh digital clipping
+            if v > 0.88 {
+                out[i] = 0.88 + 0.12 * tanhf((v - 0.88) / 0.12)
+            } else if v < -0.88 {
+                out[i] = -0.88 + 0.12 * tanhf((v + 0.88) / 0.12)
+            } else {
+                out[i] = v
+            }
+        }
+        return (out, rawPeak, gain)
+    }
+}
+
+struct AudioInputDeviceInfo {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+    let isDefault: Bool
+    let isVirtual: Bool
+    let isMuted: Bool
+    let inputVolume: Float
+    let sampleRate: Double
+
+    func toDictionary() -> [String: Any] {
+        return [
+            "uid": uid,
+            "name": name,
+            "isDefault": isDefault,
+            "isVirtual": isVirtual,
+            "isMuted": isMuted,
+            "inputVolume": Double(inputVolume),
+            "sampleRate": sampleRate,
+        ]
+    }
+}
+
+enum AudioInputDeviceCatalog {
+    static func defaultInputDeviceID() -> AudioDeviceID {
+        var devID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID)
+        return devID
+    }
+
+    static func listInputDevices() -> [AudioInputDeviceInfo] {
+        let defID = defaultInputDeviceID()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size > 0 else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
+            return []
+        }
+
+        var result: [AudioInputDeviceInfo] = []
+        for id in ids {
+            guard inputChannelCount(id) > 0 else { continue }
+            let uid = deviceStringProp(id, selector: kAudioDevicePropertyDeviceUID)
+            let name = deviceStringProp(id, selector: kAudioObjectPropertyName)
+            if uid.isEmpty || name.isEmpty { continue }
+            // Skip CoreAudio's transient private aggregate devices
+            if uid.hasPrefix("CADefaultDeviceAggregate") || name.hasPrefix("MeetingScribeAggregate") {
+                continue
+            }
+            let transport = deviceTransportType(id)
+            let isVirtual = (transport == kAudioDeviceTransportTypeVirtual || transport == kAudioDeviceTransportTypeAggregate)
+            let (vol, muted) = deviceVolumeAndMute(id)
+            let sr = deviceSampleRate(id)
+            result.append(
+                AudioInputDeviceInfo(
+                    id: id,
+                    uid: uid,
+                    name: name,
+                    isDefault: id == defID,
+                    isVirtual: isVirtual,
+                    isMuted: muted,
+                    inputVolume: vol,
+                    sampleRate: sr
+                )
+            )
+        }
+        // Sort: system default first, then real hardware mics, then virtual devices
+        result.sort { a, b in
+            if a.isDefault != b.isDefault { return a.isDefault }
+            if a.isVirtual != b.isVirtual { return !a.isVirtual }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+        return result
+    }
+
+    static func resolveInputDevice(preferredUID: String?) -> AudioInputDeviceInfo? {
+        let devices = listInputDevices()
+        if let uid = preferredUID?.trimmingCharacters(in: .whitespacesAndNewlines), !uid.isEmpty {
+            if let exact = devices.first(where: { $0.uid == uid }) {
+                return exact
+            }
+        }
+        if let def = devices.first(where: { $0.isDefault }) {
+            return def
+        }
+        return devices.first
+    }
+
+    private static func inputChannelCount(_ id: AudioDeviceID) -> Int {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, raw) == noErr else { return 0 }
+        let abl = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return abl.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private static func deviceStringProp(_ id: AudioDeviceID, selector: AudioObjectPropertySelector) -> String {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfStr: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &cfStr) == noErr,
+              let val = cfStr?.takeRetainedValue() else {
+            return ""
+        }
+        return val as String
+    }
+
+    private static func deviceTransportType(_ id: AudioDeviceID) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var t: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &t)
+        return t
+    }
+
+    private static func deviceSampleRate(_ id: AudioDeviceID) -> Double {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var sr: Double = 0
+        var size = UInt32(MemoryLayout<Double>.size)
+        _ = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &sr)
+        return sr
+    }
+
+    private static func deviceVolumeAndMute(_ id: AudioDeviceID) -> (Float, Bool) {
+        var vol: Float = 1.0
+        var muted = false
+        var szF = UInt32(MemoryLayout<Float32>.size)
+        var szU = UInt32(MemoryLayout<UInt32>.size)
+        for elem: UInt32 in [0, 1] {
+            var addrV = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: elem
+            )
+            if AudioObjectHasProperty(id, &addrV) {
+                var v: Float32 = 1.0
+                if AudioObjectGetPropertyData(id, &addrV, 0, nil, &szF, &v) == noErr {
+                    vol = v
+                    break
+                }
+            }
+        }
+        for elem: UInt32 in [0, 1] {
+            var addrM = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: elem
+            )
+            if AudioObjectHasProperty(id, &addrM) {
+                var m: UInt32 = 0
+                if AudioObjectGetPropertyData(id, &addrM, 0, nil, &szU, &m) == noErr {
+                    muted = (m != 0)
+                    break
+                }
+            }
+        }
+        return (vol, muted)
+    }
+}
+
 final class LinearResamplerTo16k {
     private let step: Double
     private var buffer: [Float] = []
@@ -168,7 +450,7 @@ final class LinearResamplerTo16k {
             sumSq += s * s
         }
         let rms = sqrtf(sumSq / Float(monoSamples.count))
-        let level = min(1.0, rms * 3.5)
+        let level = rmsToMeterLevel(rms)
 
         buffer.append(contentsOf: monoSamples)
         var out: [Int16] = []
@@ -446,7 +728,7 @@ final class SystemAudioTapCapture {
         }
     }
 
-    private static func queryFirstInputStreamFormat(deviceID: AudioObjectID) -> AudioStreamBasicDescription? {
+    fileprivate static func queryFirstInputStreamFormat(deviceID: AudioObjectID) -> AudioStreamBasicDescription? {
         var streamsAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreams,
             mScope: kAudioDevicePropertyScopeInput,
@@ -480,7 +762,7 @@ final class SystemAudioTapCapture {
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferListPtr))
         guard !buffers.isEmpty else { return }
 
-        let mono = extractMonoFloat(buffers: buffers, asbd: formatASBD)
+        let mono = Self.extractMonoFloat(buffers: buffers, asbd: formatASBD)
         guard !mono.isEmpty else { return }
         let (pcm, level) = resampler.process(monoSamples: mono)
         if !pcm.isEmpty || level > 0 {
@@ -488,7 +770,7 @@ final class SystemAudioTapCapture {
         }
     }
 
-    private func extractMonoFloat(
+    fileprivate static func extractMonoFloat(
         buffers: UnsafeMutableAudioBufferListPointer,
         asbd: AudioStreamBasicDescription
     ) -> [Float] {
@@ -562,14 +844,32 @@ final class SystemAudioTapCapture {
 }
 
 final class MicrophoneCapture {
-    private var engine: AVAudioEngine?
-    private var resampler: LinearResamplerTo16k?
-    private var configObserver: NSObjectProtocol?
+    // CoreAudio HAL direct capture pipeline (works reliably for default AND non-default devices
+    // without AVAudioEngine's CADefaultDeviceAggregate conflicts or AudioUnitSetProperty silent-0 bugs).
+    private var activeDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var ioProcID: AudioDeviceIOProcID?
+    private var formatASBD = AudioStreamBasicDescription()
+
+    // Fallback AVAudioEngine (used only if HAL IOProc fails on system default device)
+    private var fallbackEngine: AVAudioEngine?
+    private var fallbackConfigObserver: NSObjectProtocol?
+
+    private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var deviceSampleRateListenerBlock: AudioObjectPropertyListenerBlock?
+    private var deviceAliveListenerBlock: AudioObjectPropertyListenerBlock?
+    private var listenedDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+
     private var pendingRestartWork: DispatchWorkItem?
-    private let queue = DispatchQueue(label: "com.meetingscribe.mic", qos: .userInteractive)
+    private let controlQueue = DispatchQueue(label: "com.meetingscribe.mic.control", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.meetingscribe.mic.io", qos: .userInteractive)
+    private let stateLock = NSLock()
     private var isActive = false
+    private var generation: UInt64 = 0
+    private var preferredDeviceUID: String?
+    private(set) var activeDeviceInfo: AudioInputDeviceInfo?
 
     var onPcmSamples: (([Int16], Float) -> Void)?
+    var onActiveDeviceChanged: ((AudioInputDeviceInfo?) -> Void)?
 
     static func ensureAuthorized(completion: @escaping (Result<Void, Error>) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -594,18 +894,131 @@ final class MicrophoneCapture {
         }
     }
 
-    func start() throws {
-        isActive = true
+    func start(preferredDeviceUID: String? = nil) throws {
+        stateLock.lock()
+        self.preferredDeviceUID = preferredDeviceUID
+        self.isActive = true
+        stateLock.unlock()
+
         do {
-            try startEngineLocked()
+            try startPipelineLocked()
+            installDefaultInputDeviceListener()
         } catch {
-            isActive = false
-            stopEngineOnly()
+            stateLock.lock()
+            self.isActive = false
+            self.generation &+= 1
+            stateLock.unlock()
+            removeDefaultInputDeviceListener()
+            stopPipelineOnly()
             throw error
         }
     }
 
-    private func startEngineLocked() throws {
+    func switchDevice(preferredDeviceUID: String?) throws {
+        stateLock.lock()
+        self.preferredDeviceUID = preferredDeviceUID
+        let active = self.isActive
+        stateLock.unlock()
+
+        guard active else { return }
+        pendingRestartWork?.cancel()
+        pendingRestartWork = nil
+        stopPipelineOnly()
+        try startPipelineLocked()
+    }
+
+    private func queryDeviceInputFormat(deviceID: AudioDeviceID, fallbackSampleRate: Double) -> AudioStreamBasicDescription {
+        var asbd = AudioStreamBasicDescription()
+        var devFmtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var devFmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        _ = AudioObjectGetPropertyData(deviceID, &devFmtAddr, 0, nil, &devFmtSize, &asbd)
+        if asbd.mSampleRate <= 0 || asbd.mChannelsPerFrame == 0 {
+            if let streamFmt = SystemAudioTapCapture.queryFirstInputStreamFormat(deviceID: deviceID) {
+                asbd = streamFmt
+            }
+        }
+        if asbd.mSampleRate <= 0 {
+            asbd.mSampleRate = fallbackSampleRate > 0 ? fallbackSampleRate : 48000.0
+        }
+        if asbd.mChannelsPerFrame == 0 {
+            asbd.mChannelsPerFrame = 1
+        }
+        if asbd.mBitsPerChannel == 0 || asbd.mFormatFlags == 0 {
+            asbd.mBitsPerChannel = 32
+            asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+        }
+        return asbd
+    }
+
+    private func startPipelineLocked() throws {
+        stateLock.lock()
+        let prefUID = self.preferredDeviceUID
+        self.generation &+= 1
+        let myGen = self.generation
+        stateLock.unlock()
+
+        guard let targetDev = AudioInputDeviceCatalog.resolveInputDevice(preferredUID: prefUID) else {
+            throw MeetingScribeAudioError.captureSetupFailed("未检测到可用的麦克风输入设备。")
+        }
+
+        self.activeDeviceInfo = targetDev
+        onActiveDeviceChanged?(targetDev)
+
+        let asbd = queryDeviceInputFormat(deviceID: targetDev.id, fallbackSampleRate: targetDev.sampleRate)
+        self.formatASBD = asbd
+
+        let localResampler = LinearResamplerTo16k(inputSampleRate: asbd.mSampleRate)
+        let localAgc = MicAutoGainProcessor()
+        let capturedAsbd = asbd
+
+        var procID: AudioDeviceIOProcID?
+        let createStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, targetDev.id, ioQueue) {
+            [weak self] _, inInputData, _, _, _ in
+            guard let self else { return }
+            self.stateLock.lock()
+            let valid = self.isActive && self.generation == myGen
+            self.stateLock.unlock()
+            guard valid else { return }
+
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+            guard !buffers.isEmpty else { return }
+            let mono = SystemAudioTapCapture.extractMonoFloat(buffers: buffers, asbd: capturedAsbd)
+            guard !mono.isEmpty else { return }
+
+            let (boosted, _, _) = localAgc.process(mono)
+            let (pcm, level) = localResampler.process(monoSamples: boosted)
+            if !pcm.isEmpty || level > 0 {
+                self.onPcmSamples?(pcm, level)
+            }
+        }
+
+        if createStatus == noErr, let validProcID = procID {
+            let startStatus = AudioDeviceStart(targetDev.id, validProcID)
+            if startStatus == noErr {
+                self.activeDeviceID = targetDev.id
+                self.ioProcID = validProcID
+                installActiveDeviceListeners(deviceID: targetDev.id)
+                return
+            }
+            _ = AudioDeviceDestroyIOProcID(targetDev.id, validProcID)
+        }
+
+        // Fallback to plain AVAudioEngine only if HAL failed on the system default device
+        if targetDev.isDefault {
+            try startFallbackAVAudioEngine(myGen: myGen)
+            return
+        }
+
+        throw MeetingScribeAudioError.captureSetupFailed(
+            "无法启动麦克风「\(targetDev.name)」（CoreAudio 错误码 \(createStatus)）。请尝试切换其他麦克风或检查麦克风权限。"
+        )
+    }
+
+    private func startFallbackAVAudioEngine(myGen: UInt64) throws {
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
         var format = inputNode.outputFormat(forBus: 0)
@@ -617,10 +1030,15 @@ final class MicrophoneCapture {
         }
 
         let localResampler = LinearResamplerTo16k(inputSampleRate: format.sampleRate)
-        self.resampler = localResampler
+        let localAgc = MicAutoGainProcessor()
 
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
             guard let self, let channelData = buffer.floatChannelData else { return }
+            self.stateLock.lock()
+            let valid = self.isActive && self.generation == myGen
+            self.stateLock.unlock()
+            guard valid else { return }
+
             let frameLength = Int(buffer.frameLength)
             let channelCount = Int(buffer.format.channelCount)
             guard frameLength > 0, channelCount > 0 else { return }
@@ -633,56 +1051,170 @@ final class MicrophoneCapture {
                     mono[i] += samples[i] * invCh
                 }
             }
-            let (pcm, level) = localResampler.process(monoSamples: mono)
+            let (boosted, _, _) = localAgc.process(mono)
+            let (pcm, level) = localResampler.process(monoSamples: boosted)
             if !pcm.isEmpty || level > 0 {
                 self.onPcmSamples?(pcm, level)
             }
         }
 
-        // Auto-rebind when user plugs in or switches headphones / AirPods mid-recording
-        configObserver = NotificationCenter.default.addObserver(
+        fallbackConfigObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: audioEngine,
             queue: nil
         ) { [weak self] _ in
-            self?.scheduleEngineRestart()
+            self?.scheduleRestart()
         }
 
         audioEngine.prepare()
         try audioEngine.start()
-        self.engine = audioEngine
+        self.fallbackEngine = audioEngine
     }
 
-    private func scheduleEngineRestart() {
-        guard isActive else { return }
+    private func installActiveDeviceListeners(deviceID: AudioDeviceID) {
+        removeActiveDeviceListeners()
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown) else { return }
+        listenedDeviceID = deviceID
+
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let srBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRestart()
+        }
+        if AudioObjectAddPropertyListenerBlock(deviceID, &srAddr, controlQueue, srBlock) == noErr {
+            deviceSampleRateListenerBlock = srBlock
+        }
+
+        var aliveAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let aliveBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRestart()
+        }
+        if AudioObjectAddPropertyListenerBlock(deviceID, &aliveAddr, controlQueue, aliveBlock) == noErr {
+            deviceAliveListenerBlock = aliveBlock
+        }
+    }
+
+    private func removeActiveDeviceListeners() {
+        let devID = listenedDeviceID
+        if devID != AudioDeviceID(kAudioObjectUnknown) {
+            if let srBlock = deviceSampleRateListenerBlock {
+                var srAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyNominalSampleRate,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                _ = AudioObjectRemovePropertyListenerBlock(devID, &srAddr, controlQueue, srBlock)
+            }
+            if let aliveBlock = deviceAliveListenerBlock {
+                var aliveAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyDeviceIsAlive,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                _ = AudioObjectRemovePropertyListenerBlock(devID, &aliveAddr, controlQueue, aliveBlock)
+            }
+        }
+        deviceSampleRateListenerBlock = nil
+        deviceAliveListenerBlock = nil
+        listenedDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private func installDefaultInputDeviceListener() {
+        removeDefaultInputDeviceListener()
+        var inAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.stateLock.lock()
+            let pref = (self.preferredDeviceUID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            self.stateLock.unlock()
+            // Only auto-rebind on system default change when user chose "follow system default"
+            if pref.isEmpty {
+                self.scheduleRestart()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &inAddr, controlQueue, block) == noErr {
+            defaultInputListenerBlock = block
+        }
+    }
+
+    private func removeDefaultInputDeviceListener() {
+        if let block = defaultInputListenerBlock {
+            var inAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &inAddr, controlQueue, block)
+            defaultInputListenerBlock = nil
+        }
+    }
+
+    private func scheduleRestart() {
+        stateLock.lock()
+        let active = self.isActive
+        stateLock.unlock()
+        guard active else { return }
+
         pendingRestartWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isActive else { return }
-            self.stopEngineOnly()
-            try? self.startEngineLocked()
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillActive = self.isActive
+            self.stateLock.unlock()
+            guard stillActive else { return }
+            self.stopPipelineOnly()
+            try? self.startPipelineLocked()
         }
         pendingRestartWork = work
-        queue.asyncAfter(deadline: .now() + 0.35, execute: work)
+        controlQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    private func stopEngineOnly() {
-        if let obs = configObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configObserver = nil
+    private func stopPipelineOnly() {
+        stateLock.lock()
+        self.generation &+= 1
+        stateLock.unlock()
+
+        removeActiveDeviceListeners()
+
+        if let proc = ioProcID, activeDeviceID != AudioDeviceID(kAudioObjectUnknown) {
+            _ = AudioDeviceStop(activeDeviceID, proc)
+            _ = AudioDeviceDestroyIOProcID(activeDeviceID, proc)
         }
-        if let engine {
+        ioProcID = nil
+        activeDeviceID = AudioDeviceID(kAudioObjectUnknown)
+
+        if let obs = fallbackConfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+            fallbackConfigObserver = nil
+        }
+        if let engine = fallbackEngine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
-        engine = nil
-        resampler = nil
+        fallbackEngine = nil
     }
 
     func stop() {
-        isActive = false
+        stateLock.lock()
+        self.isActive = false
+        self.generation &+= 1
+        stateLock.unlock()
+
         pendingRestartWork?.cancel()
         pendingRestartWork = nil
-        stopEngineOnly()
+        removeDefaultInputDeviceListener()
+        stopPipelineOnly()
     }
 }
 
@@ -755,6 +1287,10 @@ struct RecorderStatusSnapshot {
     let micLevel: Float
     let remoteLevel: Float
     let autoStarted: Bool
+    let activeMicName: String
+    let activeMicUid: String
+    let activeMicIsVirtual: Bool
+    let activeMicMuted: Bool
 }
 
 struct RecorderStopInfo {
@@ -765,6 +1301,8 @@ struct RecorderStopInfo {
 }
 
 final class NativeDualRecorder {
+    private static let preferredMicDefaultsKey = "ms_preferred_mic_uid"
+
     static var recordingsRootDir: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return appSupport.appendingPathComponent("MeetingScribe/recordings", isDirectory: true)
@@ -792,23 +1330,83 @@ final class NativeDualRecorder {
     private var remoteLevel: Float = 0
     private var lastMicUpdate = Date.distantPast
     private var lastRemoteUpdate = Date.distantPast
+    private var activeMicDevice: AudioInputDeviceInfo?
+
+    var preferredMicUID: String {
+        get { UserDefaults.standard.string(forKey: Self.preferredMicDefaultsKey) ?? "" }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.preferredMicDefaultsKey)
+            } else {
+                UserDefaults.standard.set(clean, forKey: Self.preferredMicDefaultsKey)
+            }
+        }
+    }
+
+    func listAudioInputsPayload() -> [String: Any] {
+        let devices = AudioInputDeviceCatalog.listInputDevices()
+        let selected = preferredMicUID
+        stateLock.lock()
+        let curActive = activeMicDevice
+        stateLock.unlock()
+        let resolved = curActive ?? AudioInputDeviceCatalog.resolveInputDevice(preferredUID: selected)
+        return [
+            "devices": devices.map { $0.toDictionary() },
+            "selectedUid": selected,
+            "activeUid": resolved?.uid ?? "",
+            "activeName": resolved?.name ?? "",
+            "activeIsVirtual": resolved?.isVirtual ?? false,
+            "activeMuted": resolved?.isMuted ?? false,
+        ]
+    }
+
+    func setPreferredMicDevice(uid: String) throws -> [String: Any] {
+        preferredMicUID = uid
+        stateLock.lock()
+        let cap = isRecording ? micCapture : nil
+        stateLock.unlock()
+        if let cap {
+            try cap.switchDevice(preferredDeviceUID: uid.isEmpty ? nil : uid)
+        } else {
+            let resolved = AudioInputDeviceCatalog.resolveInputDevice(preferredUID: uid)
+            stateLock.lock()
+            activeMicDevice = resolved
+            stateLock.unlock()
+        }
+        return listAudioInputsPayload()
+    }
 
     func currentSnapshot() -> RecorderStatusSnapshot {
         stateLock.lock()
-        defer { stateLock.unlock() }
+        let activeDev = activeMicDevice
+        let rec = isRecording
+        let paused = isPaused
+        let sid = sessionId
+        let m = mode
+        let t = title
         let now = Date()
-        let mLv = (!isRecording || isPaused || now.timeIntervalSince(lastMicUpdate) > 0.28) ? Float(0) : micLevel
-        let rLv = (!isRecording || isPaused || now.timeIntervalSince(lastRemoteUpdate) > 0.28) ? Float(0) : remoteLevel
+        let elapsed = activeElapsedLocked(at: now)
+        let mLv = (!rec || paused || now.timeIntervalSince(lastMicUpdate) > 0.28) ? Float(0) : micLevel
+        let rLv = (!rec || paused || now.timeIntervalSince(lastRemoteUpdate) > 0.28) ? Float(0) : remoteLevel
+        let autoSt = autoStarted
+        stateLock.unlock()
+
+        let resolved = activeDev ?? AudioInputDeviceCatalog.resolveInputDevice(preferredUID: preferredMicUID)
         return RecorderStatusSnapshot(
-            isRecording: isRecording,
-            isPaused: isPaused,
-            sessionId: sessionId,
-            mode: mode,
-            title: title,
-            elapsedSec: activeElapsedLocked(at: now),
+            isRecording: rec,
+            isPaused: paused,
+            sessionId: sid,
+            mode: m,
+            title: t,
+            elapsedSec: elapsed,
             micLevel: mLv,
             remoteLevel: rLv,
-            autoStarted: autoStarted
+            autoStarted: autoSt,
+            activeMicName: resolved?.name ?? "",
+            activeMicUid: resolved?.uid ?? "",
+            activeMicIsVirtual: resolved?.isVirtual ?? false,
+            activeMicMuted: resolved?.isMuted ?? false
         )
     }
 
@@ -860,7 +1458,14 @@ final class NativeDualRecorder {
                         cap.onPcmSamples = { [weak self] pcm, level in
                             self?.handleTrackSamples(source: "mic", pcm: pcm, level: level)
                         }
-                        try cap.start()
+                        cap.onActiveDeviceChanged = { [weak self] devInfo in
+                            guard let self else { return }
+                            self.stateLock.lock()
+                            self.activeMicDevice = devInfo
+                            self.stateLock.unlock()
+                        }
+                        let prefUid = self.preferredMicUID
+                        try cap.start(preferredDeviceUID: prefUid.isEmpty ? nil : prefUid)
                         mCap = cap
                     }
 
@@ -1042,6 +1647,46 @@ func runAudioSelfTest() -> Bool {
         }
         guard level > 0.5 else {
             fputs("Self-test failed: unexpected RMS level \(level)\n", stderr)
+            return false
+        }
+
+        // 1b. Test MicAutoGainProcessor: boosts quiet high-SNR speech without amplifying dead silence or steady room noise
+        let agc = MicAutoGainProcessor()
+        // Seed low headset noise floor (~0.00007, matching real 18:16 profile)
+        _ = agc.process([Float](repeating: 0.00007, count: 2048))
+        var quietVoice = [Float](repeating: 0, count: 2048)
+        for i in 0..<2048 {
+            quietVoice[i] = 0.004 * sinf(2.0 * .pi * 220.0 * Float(i) / 48000.0)
+        }
+        var agcBoosted: [Float] = []
+        for _ in 0..<8 {
+            let (b, _, _) = agc.process(quietVoice)
+            agcBoosted = b
+        }
+        let agcPeak = agcBoosted.reduce(Float(0)) { max($0, abs($1)) }
+        guard agcPeak >= 0.03 else {
+            fputs("Self-test failed: MicAutoGainProcessor did not boost quiet speech (peak=\(agcPeak))\n", stderr)
+            return false
+        }
+        let agcSilence = MicAutoGainProcessor()
+        let (_, _, silGain) = agcSilence.process([Float](repeating: 0.00005, count: 2048))
+        guard silGain <= 1.05 else {
+            fputs("Self-test failed: MicAutoGainProcessor amplified near-silence (gain=\(silGain))\n", stderr)
+            return false
+        }
+        // Negative: steady office room ambient noise (~0.005) must stay unamplified
+        let agcRoom = MicAutoGainProcessor()
+        var roomGain: Float = 1.0
+        for _ in 0..<12 {
+            let (_, _, g) = agcRoom.process([Float](repeating: 0.005, count: 2048))
+            roomGain = g
+        }
+        guard roomGain <= 1.1 else {
+            fputs("Self-test failed: MicAutoGainProcessor amplified steady room noise (gain=\(roomGain))\n", stderr)
+            return false
+        }
+        guard rmsToMeterLevel(0.003) >= 0.1 && rmsToMeterLevel(0.0001) == 0.0 else {
+            fputs("Self-test failed: perceptual dB meter scale invalid\n", stderr)
             return false
         }
 

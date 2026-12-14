@@ -17,6 +17,7 @@ from .audio_utils import (
     detect_speech_activity,
     extract_speech_regions,
     load_wav_float32,
+    normalize_low_gain_speech,
     segment_rms,
 )
 
@@ -41,6 +42,14 @@ def get_local_whisper_engine() -> str:
     if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
         return "mlx-whisper"
     return "faster-whisper"
+
+
+def get_runtime_engine_tag() -> str:
+    """Return granular engine tag for anonymous product telemetry."""
+    eng = get_local_whisper_engine()
+    if eng == "mlx-whisper":
+        return "mlx-whisper"
+    return "faster-whisper-cuda" if _has_cuda_gpu() else "faster-whisper-cpu"
 
 
 def get_default_model_repo() -> str:
@@ -419,6 +428,7 @@ def transcribe_track_local(
     """
     samples, sr = load_wav_float32(wav_path)
     total_dur = samples.size / float(max(1, sr))
+    samples, _applied_gain = normalize_low_gain_speech(samples, sr=sr)
     if total_dur <= 0.0 or not detect_speech_activity(samples, sr=sr):
         if progress_cb:
             progress_cb(

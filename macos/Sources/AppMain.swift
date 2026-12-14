@@ -26,8 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var processingPercent: Int? = nil
     private var processingLabel: String = ""
     private var stateBroadcastTimer: Timer?
+    private var periodicUpdateTimer: Timer?
     private var sigtermSource: DispatchSourceSignal?
     private var didFallbackToLocalWeb = false
+    private var promptedBackgroundReadyVersion: String? = nil
 
     private var studioRemoteURL: URL? {
         if let envUrl = ProcessInfo.processInfo.environment["MEETING_SCRIBE_STUDIO_URL"],
@@ -60,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         // blocking when talking to local Whisper (127.0.0.1:8765), while syncing latest cloud UI assets.
         localWeb.start(preferredPort: 8766)
         if let remoteUrl = studioRemoteURL {
-            localWeb.syncFromCloud(studioRemoteURL: remoteUrl, timeout: 1.5) { [weak self] in
+            localWeb.syncFromCloud(studioRemoteURL: remoteUrl, timeout: 1.5) { [weak self] _ in
                 self?.loadStudioPage()
             }
         } else {
@@ -72,10 +74,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
             self?.updater.checkForUpdates(userInitiated: false)
         }
+        startPeriodicUpdateTimer()
+    }
+
+    private func startPeriodicUpdateTimer() {
+        periodicUpdateTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 2 * 3600, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.updater.checkForUpdates(userInitiated: false)
+            if let remoteUrl = self.studioRemoteURL {
+                self.localWeb.syncFromCloud(studioRemoteURL: remoteUrl, timeout: 5.0) { [weak self] didChange in
+                    if didChange {
+                        self?.pushEvent(["type": "web_ui_updated"])
+                    }
+                }
+            }
+        }
+        timer.tolerance = 60
+        periodicUpdateTimer = timer
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        updater.checkIfStale(minIntervalSeconds: 4 * 3600)
+        updater.checkIfStale(minIntervalSeconds: 2 * 3600)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -87,6 +107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         sigtermSource?.cancel()
         sigtermSource = nil
         stopStateBroadcastTimer()
+        periodicUpdateTimer?.invalidate()
+        periodicUpdateTimer = nil
         tmMonitor.stop()
         if recorder.currentSnapshot().isRecording {
             _ = recorder.stop()
@@ -444,10 +466,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         updater.isBusyRecordingProvider = { [weak self] in
             self?.recorder.currentSnapshot().isRecording ?? false
         }
-        updater.onStateChange = { [weak self] _ in
+        updater.onStateChange = { [weak self] snap in
             guard let self else { return }
             self.updateMenuBarUI()
             self.pushUpdateStatus()
+            // If window is hidden in menu bar when silent update becomes ready (and not busy), bring forward to confirm restart
+            if snap.phase == .readyToRestart,
+               let readyVer = snap.readyVersion,
+               self.promptedBackgroundReadyVersion != readyVer,
+               !self.recorder.currentSnapshot().isRecording,
+               self.processingPercent == nil,
+               self.mainWindow?.isVisible != true {
+                self.promptedBackgroundReadyVersion = readyVer
+                self.presentReadyToRestartAlert(snap: snap)
+            }
         }
         updater.onWillTerminateForUpdate = {
             NSApplication.shared.terminate(nil)
@@ -506,11 +538,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             statusItem?.button?.title = "⏳ \(pct)%"
         } else if tmState == .inMeeting {
             statusItem?.button?.title = "🎙️ 会议中"
+        } else if updSnap.phase == .readyToRestart {
+            statusItem?.button?.title = "🎙️ 纪要 · 待重启"
+        } else if updSnap.phase == .available {
+            statusItem?.button?.title = "🎙️ 纪要 · 新版"
         } else {
             statusItem?.button?.title = "🎙️ 纪要"
         }
 
         switch updSnap.phase {
+        case .readyToRestart:
+            updateMenuItem?.title = "✨ 新版本 v\(updSnap.readyVersion ?? updSnap.latestVersion ?? "") 已就绪（点击立即重启）"
         case .available:
             updateMenuItem?.title = "⬆️ 发现新版本 v\(updSnap.latestVersion ?? "")（立即更新）"
         case .checking:
@@ -556,6 +594,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     @objc private func menuCheckForUpdates() {
         let cur = updater.currentSnapshot()
+        if cur.phase == .readyToRestart {
+            presentReadyToRestartAlert(snap: cur)
+            return
+        }
         if cur.phase == .available {
             presentUpdateConfirmationAlert(snap: cur)
             return
@@ -563,7 +605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         showMainWindow()
         updater.checkForUpdates(userInitiated: true) { [weak self] snap in
             guard let self else { return }
-            if snap.phase == .available {
+            if snap.phase == .readyToRestart {
+                self.presentReadyToRestartAlert(snap: snap)
+            } else if snap.phase == .available {
                 self.presentUpdateConfirmationAlert(snap: snap)
             } else if snap.phase == .upToDate || snap.phase == .error {
                 let alert = NSAlert()
@@ -573,6 +617,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 alert.addButton(withTitle: "知道了")
                 alert.runModal()
             }
+        }
+    }
+
+    private func presentReadyToRestartAlert(snap: UpdateSnapshot) {
+        showMainWindow()
+        let ver = snap.readyVersion ?? snap.latestVersion ?? ""
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "新版本 v\(ver) 已更新完成"
+        let notesText = (snap.notes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? "\n\n更新内容：\n\(snap.notes!)"
+            : ""
+        alert.informativeText = "新版本已在后台静默下载并校验就绪，点击「确认并立即重启」将立刻应用更新（约 2 秒，您的录音、声纹与配置均完整保留）。\(notesText)"
+        alert.addButton(withTitle: "确认并立即重启")
+        alert.addButton(withTitle: "稍后重启")
+        if alert.runModal() == .alertFirstButtonReturn {
+            updater.applyStagedUpdate(completion: nil)
         }
     }
 
@@ -670,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             "title": info.title,
             "mode": info.mode,
         ])
+        updater.resumeDeferredAutoStageIfNeeded()
     }
 
     // MARK: - WKScriptMessageHandler
@@ -693,6 +755,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 "mode": snap.mode,
                 "title": snap.title,
                 "elapsedSec": snap.elapsedSec,
+                "activeMicName": snap.activeMicName,
+                "activeMicUid": snap.activeMicUid,
+                "activeMicIsVirtual": snap.activeMicIsVirtual,
+                "activeMicMuted": snap.activeMicMuted,
+                "selectedMicUid": recorder.preferredMicUID,
                 "tencentMeetingState": tmMonitor.currentState().rawValue,
                 "autoRecord": tmMonitor.autoRecordEnabled,
                 "appVersion": updater.currentVersion,
@@ -739,6 +806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 "title": info.title,
                 "mode": info.mode,
             ])
+            updater.resumeDeferredAutoStageIfNeeded()
 
         case "setAutoRecord":
             let enabled = (payload["enabled"] as? Bool) ?? false
@@ -747,11 +815,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             pushTencentMeetingStatus()
             replyBridge(id: reqId, ok: true, data: ["autoRecord": enabled])
 
+        case "listAudioInputs":
+            replyBridge(id: reqId, ok: true, data: recorder.listAudioInputsPayload())
+
+        case "setAudioInput":
+            let uid = (payload["uid"] as? String) ?? ""
+            do {
+                let info = try recorder.setPreferredMicDevice(uid: uid)
+                pushRecorderState()
+                replyBridge(id: reqId, ok: true, data: info)
+            } catch {
+                replyBridge(id: reqId, ok: false, data: nil, errorMsg: "切换麦克风失败：\(error.localizedDescription)")
+            }
+
         case "saveFile":
             let filename = (payload["filename"] as? String) ?? "会议纪要.md"
             let textContent = payload["textContent"] as? String
+            let base64Content = payload["base64Content"] as? String
             let sessionId = payload["sessionId"] as? String
-            handleSaveFile(reqId: reqId, filename: filename, textContent: textContent, sessionId: sessionId)
+            let saveAs = (payload["saveAs"] as? Bool) ?? false
+            let directToDownloads = (payload["directToDownloads"] as? Bool) ?? !saveAs
+            let autoReveal = (payload["autoReveal"] as? Bool) ?? true
+            handleSaveFile(
+                reqId: reqId,
+                filename: filename,
+                textContent: textContent,
+                base64Content: base64Content,
+                sessionId: sessionId,
+                directToDownloads: directToDownloads,
+                autoReveal: autoReveal
+            )
+
+        case "revealInFolder":
+            let rawPath = (payload["path"] as? String) ?? ""
+            if ExportFileHelper.revealInFinder(rawPath: rawPath) {
+                replyBridge(id: reqId, ok: true, data: ["revealed": true])
+            } else {
+                replyBridge(id: reqId, ok: false, data: nil, errorMsg: "无法打开该位置：文件不存在或不在允许的导出目录中")
+            }
 
         case "setProcessingProgress":
             let active = (payload["active"] as? Bool) ?? false
@@ -782,6 +883,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
             }
 
+        case "applyStagedUpdate":
+            updater.applyStagedUpdate { [weak self] result in
+                switch result {
+                case .success:
+                    self?.replyBridge(id: reqId, ok: true, data: ["started": true])
+                case .failure(let err):
+                    self?.replyBridge(id: reqId, ok: false, data: nil, errorMsg: err.localizedDescription)
+                }
+            }
+
+        case "setAutoUpdate":
+            let enabled = (payload["enabled"] as? Bool) ?? false
+            updater.setAutoUpdateEnabled(enabled)
+            replyBridge(id: reqId, ok: true, data: updater.currentSnapshot().toDictionary())
+
         case "setUpdateFeedUrl":
             let feedUrl = payload["feedUrl"] as? String
             updater.setCustomFeedURL(feedUrl)
@@ -801,40 +917,127 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
 
-    private func handleSaveFile(reqId: String, filename: String, textContent: String?, sessionId: String?) {
+    private func writeExportContent(
+        to destUrl: URL,
+        textContent: String?,
+        base64Content: String?,
+        sessionId: String?
+    ) throws {
+        let fm = FileManager.default
+        if let textContent {
+            try textContent.write(to: destUrl, atomically: true, encoding: .utf8)
+            return
+        }
+        if let base64Content {
+            guard let data = Data(base64Encoded: base64Content, options: .ignoreUnknownCharacters) else {
+                throw NSError(
+                    domain: "MeetingScribe.Export",
+                    code: 400,
+                    userInfo: [NSLocalizedDescriptionKey: "导出文件内容编码无效"]
+                )
+            }
+            try data.write(to: destUrl, options: .atomic)
+            return
+        }
+        if let sessionId {
+            guard ExportFileHelper.isValidSessionId(sessionId) else {
+                throw NSError(
+                    domain: "MeetingScribe.Export",
+                    code: 400,
+                    userInfo: [NSLocalizedDescriptionKey: "非法录音会话 ID"]
+                )
+            }
+            let dir = NativeDualRecorder.recordingsRootDir.appendingPathComponent(sessionId, isDirectory: true)
+            let candidates = ["mixed.wav", "remote.wav", "mic.wav"].map { dir.appendingPathComponent($0) }
+            guard let srcUrl = candidates.first(where: { fm.fileExists(atPath: $0.path) }) else {
+                throw NSError(
+                    domain: "MeetingScribe.Export",
+                    code: 404,
+                    userInfo: [NSLocalizedDescriptionKey: "未找到对应的音频文件"]
+                )
+            }
+            if fm.fileExists(atPath: destUrl.path) {
+                try fm.removeItem(at: destUrl)
+            }
+            try fm.copyItem(at: srcUrl, to: destUrl)
+            return
+        }
+        throw NSError(
+            domain: "MeetingScribe.Export",
+            code: 400,
+            userInfo: [NSLocalizedDescriptionKey: "缺少导出内容或录音会话 ID"]
+        )
+    }
+
+    private func handleSaveFile(
+        reqId: String,
+        filename: String,
+        textContent: String?,
+        base64Content: String?,
+        sessionId: String?,
+        directToDownloads: Bool,
+        autoReveal: Bool
+    ) {
+        if directToDownloads {
+            do {
+                let destUrl = try ExportFileHelper.uniqueDestinationURL(
+                    in: ExportFileHelper.defaultDownloadsDir,
+                    filename: filename
+                )
+                try writeExportContent(
+                    to: destUrl,
+                    textContent: textContent,
+                    base64Content: base64Content,
+                    sessionId: sessionId
+                )
+                ExportFileHelper.registerExportedPath(destUrl.path)
+                var revealed = false
+                if autoReveal {
+                    revealed = ExportFileHelper.revealInFinder(rawPath: destUrl.path)
+                }
+                replyBridge(id: reqId, ok: true, data: [
+                    "saved": true,
+                    "path": destUrl.path,
+                    "filename": destUrl.lastPathComponent,
+                    "folderName": ExportFileHelper.folderDisplayName(for: destUrl),
+                    "revealed": revealed,
+                ])
+            } catch {
+                replyBridge(id: reqId, ok: false, data: nil, errorMsg: "保存文件失败：\(error.localizedDescription)")
+            }
+            return
+        }
+
         let panel = NSSavePanel()
-        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        panel.nameFieldStringValue = filename
+        panel.directoryURL = ExportFileHelper.defaultDownloadsDir
+        panel.nameFieldStringValue = ExportFileHelper.sanitizeFilename(filename)
         panel.canCreateDirectories = true
 
         let finishSave: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
             guard let self else { return }
             guard resp == .OK, let destUrl = panel.url else {
-                self.replyBridge(id: reqId, ok: true, data: ["saved": false])
+                self.replyBridge(id: reqId, ok: true, data: ["saved": false, "cancelled": true])
                 return
             }
             do {
-                if let textContent {
-                    try textContent.write(to: destUrl, atomically: true, encoding: .utf8)
-                    self.replyBridge(id: reqId, ok: true, data: ["saved": true, "path": destUrl.path])
-                    return
+                try self.writeExportContent(
+                    to: destUrl,
+                    textContent: textContent,
+                    base64Content: base64Content,
+                    sessionId: sessionId
+                )
+                ExportFileHelper.registerExportedPath(destUrl.path)
+                var revealed = false
+                if autoReveal {
+                    revealed = ExportFileHelper.revealInFinder(rawPath: destUrl.path)
                 }
-                if let sessionId {
-                    let dir = NativeDualRecorder.recordingsRootDir.appendingPathComponent(sessionId, isDirectory: true)
-                    let candidates = ["mixed.wav", "remote.wav", "mic.wav"].map { dir.appendingPathComponent($0) }
-                    guard let srcUrl = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
-                        self.replyBridge(id: reqId, ok: false, data: nil, errorMsg: "未找到对应的音频文件")
-                        return
-                    }
-                    let fm = FileManager.default
-                    if fm.fileExists(atPath: destUrl.path) {
-                        try fm.removeItem(at: destUrl)
-                    }
-                    try fm.copyItem(at: srcUrl, to: destUrl)
-                    self.replyBridge(id: reqId, ok: true, data: ["saved": true, "path": destUrl.path])
-                    return
-                }
-                self.replyBridge(id: reqId, ok: false, data: nil, errorMsg: "缺少导出内容或录音会话 ID")
+                self.replyBridge(id: reqId, ok: true, data: [
+                    "saved": true,
+                    "path": destUrl.path,
+                    "filename": destUrl.lastPathComponent,
+                    "folderName": ExportFileHelper.folderDisplayName(for: destUrl),
+                    "revealed": revealed,
+                ])
             } catch {
                 self.replyBridge(id: reqId, ok: false, data: nil, errorMsg: "保存文件失败：\(error.localizedDescription)")
             }
@@ -859,6 +1062,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             "elapsedSec": snap.elapsedSec,
             "micLevel": Double(snap.micLevel),
             "remoteLevel": Double(snap.remoteLevel),
+            "activeMicName": snap.activeMicName,
+            "activeMicUid": snap.activeMicUid,
+            "activeMicIsVirtual": snap.activeMicIsVirtual,
+            "activeMicMuted": snap.activeMicMuted,
         ])
     }
 

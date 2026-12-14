@@ -1,0 +1,758 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Meeting Scribe · 产品监测与质量看板</title>
+    <style>
+      :root {
+        --bg: #070b12;
+        --surface: rgba(17, 24, 39, 0.78);
+        --surface-2: rgba(255, 255, 255, 0.04);
+        --border: rgba(255, 255, 255, 0.09);
+        --text: #f3f6fc;
+        --text-2: #94a3b8;
+        --text-3: #64748b;
+        --accent: #10b981;
+        --accent-soft: rgba(16, 185, 129, 0.16);
+        --blue: #38bdf8;
+        --amber: #f59e0b;
+        --rose: #f43f5e;
+        --radius: 16px;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background:
+          radial-gradient(900px 420px at 15% -10%, rgba(16, 185, 129, 0.14), transparent 60%),
+          radial-gradient(700px 360px at 85% -5%, rgba(56, 189, 248, 0.10), transparent 60%),
+          var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+        line-height: 1.5;
+      }
+      .hidden { display: none !important; }
+
+      /* Auth Gate */
+      .gate {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .gate-card {
+        width: min(420px, 100%);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 22px;
+        padding: 32px 28px;
+        backdrop-filter: blur(18px);
+        box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55);
+      }
+      .gate-brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+      .brand-dot {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #10b981, #0f766e);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 20px;
+        box-shadow: 0 8px 20px rgba(16, 185, 129, 0.3);
+      }
+      .gate-card h1 { margin: 0; font-size: 19px; font-weight: 700; }
+      .gate-sub { margin: 4px 0 20px; color: var(--text-2); font-size: 13px; }
+      .field-label { display: block; font-size: 12.5px; color: var(--text-2); margin-bottom: 6px; }
+      .token-input {
+        width: 100%;
+        height: 42px;
+        padding: 0 14px;
+        border-radius: 11px;
+        border: 1px solid var(--border);
+        background: rgba(5, 8, 15, 0.85);
+        color: var(--text);
+        font-size: 14px;
+        outline: none;
+      }
+      .token-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16); }
+      .remember-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 12px 0 18px;
+        font-size: 12.5px;
+        color: var(--text-2);
+        cursor: pointer;
+      }
+      .btn-primary {
+        width: 100%;
+        height: 42px;
+        border: 0;
+        border-radius: 11px;
+        background: linear-gradient(135deg, #10b981, #059669);
+        color: #fff;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn-primary:hover { opacity: 0.94; }
+      .gate-err {
+        margin-top: 12px;
+        padding: 9px 12px;
+        border-radius: 10px;
+        background: rgba(244, 63, 94, 0.14);
+        border: 1px solid rgba(244, 63, 94, 0.35);
+        color: #fda4af;
+        font-size: 12.5px;
+      }
+
+      /* Dashboard Shell */
+      .shell {
+        max-width: 1240px;
+        margin: 0 auto;
+        padding: 24px 20px 56px;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+      .topbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+      }
+      .title-group { display: flex; align-items: center; gap: 12px; }
+      .title-group h1 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
+      .meta-sub { font-size: 12px; color: var(--text-3); }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .seg {
+        display: inline-flex;
+        padding: 3px;
+        border-radius: 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+      .seg button {
+        border: 0;
+        background: transparent;
+        color: var(--text-2);
+        padding: 6px 13px;
+        border-radius: 7px;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .seg button.active {
+        background: var(--accent-soft);
+        color: #a7f3d0;
+      }
+      .pill-btn {
+        height: 34px;
+        padding: 0 12px;
+        border-radius: 9px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text-2);
+        font-size: 12.5px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .pill-btn:hover { color: var(--text); border-color: rgba(255, 255, 255, 0.2); }
+      .pill-btn.active { border-color: rgba(245, 158, 11, 0.5); color: #fcd34d; background: rgba(245, 158, 11, 0.12); }
+
+      /* KPI Grid */
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+        gap: 12px;
+      }
+      .kpi {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .kpi-label { font-size: 12px; color: var(--text-2); }
+      .kpi-val { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+      .kpi-sub { font-size: 11.5px; color: var(--text-3); }
+      .kpi-val.good { color: #34d399; }
+      .kpi-val.warn { color: #fbbf24; }
+      .kpi-val.bad { color: #fb7185; }
+
+      /* Panels */
+      .row-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .row-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+      }
+      @media (max-width: 960px) {
+        .row-2, .row-3 { grid-template-columns: 1fr; }
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 18px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .card-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .card-head h2 { margin: 0; font-size: 14.5px; font-weight: 600; }
+      .card-head span { font-size: 11.5px; color: var(--text-3); }
+
+      /* Charts */
+      .chart-wrap { width: 100%; overflow-x: auto; }
+      .bar-chart {
+        display: flex;
+        align-items: flex-end;
+        gap: 4px;
+        height: 150px;
+        padding-top: 18px;
+        border-bottom: 1px solid var(--border);
+      }
+      .bar-col {
+        flex: 1;
+        min-width: 14px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 4px;
+        height: 100%;
+        justify-content: flex-end;
+      }
+      .bar-fill {
+        width: 100%;
+        max-width: 24px;
+        border-radius: 5px 5px 2px 2px;
+        background: linear-gradient(180deg, #34d399, #059669);
+        min-height: 2px;
+        transition: height 0.25s ease;
+      }
+      .bar-fill.blue { background: linear-gradient(180deg, #38bdf8, #0284c7); }
+      .bar-lbl { font-size: 10px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+      /* Horizontal distributions */
+      .dist-list { display: flex; flex-direction: column; gap: 10px; }
+      .dist-item { display: flex; flex-direction: column; gap: 5px; }
+      .dist-row {
+        display: flex;
+        justify-content: space-between;
+        font-size: 12.5px;
+        gap: 10px;
+      }
+      .dist-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dist-num { color: var(--text-2); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+      .dist-track {
+        height: 6px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.06);
+        overflow: hidden;
+      }
+      .dist-bar {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #10b981, #38bdf8);
+      }
+      .dist-bar.warn { background: linear-gradient(90deg, #f59e0b, #f43f5e); }
+
+      /* Feed lists */
+      .feed { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; }
+      .feed-item {
+        padding: 11px 13px;
+        border-radius: 11px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .feed-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+      }
+      .badge.up { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+      .badge.down { background: rgba(244, 63, 94, 0.16); color: #fda4af; }
+      .badge.warn { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+      .badge.meta { background: rgba(148, 163, 184, 0.12); color: var(--text-2); font-weight: 500; }
+      .feed-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+      .feed-note { font-size: 12.5px; color: var(--text); }
+      .empty { color: var(--text-3); font-size: 13px; text-align: center; padding: 24px 0; }
+      .privacy-foot {
+        text-align: center;
+        font-size: 12px;
+        color: var(--text-3);
+        padding-top: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Auth Gate -->
+    <main id="authGate" class="gate">
+      <div class="gate-card">
+        <div class="gate-brand">
+          <div class="brand-dot">📊</div>
+          <div>
+            <h1>Meeting Scribe 监测看板</h1>
+            <div class="meta-sub">Privacy-First · 匿名使用与效果质量评估</div>
+          </div>
+        </div>
+        <p class="gate-sub">请输入服务端管理员访问令牌（TELEMETRY_ADMIN_TOKEN）以查看实时统计数据。</p>
+        <form id="loginForm">
+          <label class="field-label" for="tokenInput">管理员 Token</label>
+          <input id="tokenInput" class="token-input" type="password" autocomplete="off" placeholder="粘贴 TELEMETRY_ADMIN_TOKEN" required />
+          <label class="remember-row">
+            <input id="rememberChk" type="checkbox" />
+            <span>在本设备浏览器记住登录态（否则仅当前标签页会话有效）</span>
+          </label>
+          <button class="btn-primary" type="submit">进入监控看板</button>
+        </form>
+        <div id="gateErr" class="gate-err hidden"></div>
+      </div>
+    </main>
+
+    <!-- Dashboard -->
+    <div id="dashApp" class="shell hidden">
+      <header class="topbar">
+        <div class="title-group">
+          <div class="brand-dot">📊</div>
+          <div>
+            <h1>Meeting Scribe · 产品监测与质量看板</h1>
+            <div id="updatedMeta" class="meta-sub">加载中...</div>
+          </div>
+        </div>
+        <div class="controls">
+          <div class="seg" id="rangeSeg">
+            <button type="button" data-range="24h">24 小时</button>
+            <button type="button" data-range="7d" class="active">近 7 天</button>
+            <button type="button" data-range="30d">近 30 天</button>
+          </div>
+          <button id="btnToggleDev" class="pill-btn" type="button">已剔除自测流量</button>
+          <button id="btnRefresh" class="pill-btn" type="button">🔄 刷新</button>
+          <button id="btnLogout" class="pill-btn" type="button">退出</button>
+        </div>
+      </header>
+
+      <section class="kpi-grid" id="kpiGrid"></section>
+
+      <section class="row-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>活跃时段分布（北京时间 00–23 时）</h2>
+            <span>一眼看清用户什么时间在用</span>
+          </div>
+          <div class="chart-wrap">
+            <div id="hourChart" class="bar-chart"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>按天活跃与录制趋势</h2>
+            <span>柱高：录制场次 · 悬停看活跃设备与分钟数</span>
+          </div>
+          <div class="chart-wrap">
+            <div id="dayChart" class="bar-chart"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="row-3">
+        <div class="card">
+          <div class="card-head">
+            <h2>系统与版本分布</h2>
+            <span>按独立匿名设备去重</span>
+          </div>
+          <div id="distPlatform" class="dist-list"></div>
+          <div id="distVersion" class="dist-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>录音方式 &amp; 语音引擎</h2>
+            <span>双轨 / 进会自录 / 本地引擎占比</span>
+          </div>
+          <div id="distMode" class="dist-list"></div>
+          <div id="distEngine" class="dist-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>导出格式 &amp; 声纹/纪要</h2>
+            <span>用户高频落地动作</span>
+          </div>
+          <div id="distExport" class="dist-list"></div>
+          <div id="distTrigger" class="dist-list"></div>
+        </div>
+      </section>
+
+      <section class="row-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>用户效果反馈（👍 / 👎 与偏差标签）</h2>
+            <span id="fbHeadMeta"></span>
+          </div>
+          <div id="distFeedbackTags" class="dist-list"></div>
+          <div id="feedbackFeed" class="feed"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>失败报错与静音告警明细</h2>
+            <span id="issueHeadMeta"></span>
+          </div>
+          <div id="distErrors" class="dist-list"></div>
+          <div id="issueFeed" class="feed"></div>
+        </div>
+      </section>
+
+      <footer class="privacy-foot">
+        Privacy-First：本看板仅聚合匿名 UUID 与结构化计数/耗时/反馈标签，服务端白名单严格过滤一切录音、逐字稿、纪要正文、真实姓名与 API Key。
+      </footer>
+    </div>
+
+    <script>
+      (function () {
+        const API_BASE = location.pathname.startsWith("/meeting-scribe")
+          ? "/meeting-scribe/api/telemetry"
+          : "/api/telemetry";
+        const STORE_KEY = "ms_telemetry_admin_token";
+
+        let state = {
+          token: sessionStorage.getItem(STORE_KEY) || localStorage.getItem(STORE_KEY) || "",
+          range: "7d",
+          includeDev: false,
+        };
+        if (location.hash && location.hash.startsWith("#token=")) {
+          const hashTok = decodeURIComponent(location.hash.slice(7)).trim();
+          if (hashTok) {
+            state.token = hashTok;
+            sessionStorage.setItem(STORE_KEY, hashTok);
+          }
+          try {
+            history.replaceState(null, "", location.pathname + location.search);
+          } catch {}
+        }
+
+        const $ = (id) => document.getElementById(id);
+
+        function esc(str) {
+          return String(str ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+        }
+
+        function showGate(errMsg) {
+          $("dashApp").classList.add("hidden");
+          $("authGate").classList.remove("hidden");
+          const errEl = $("gateErr");
+          if (errMsg) {
+            errEl.textContent = errMsg;
+            errEl.classList.remove("hidden");
+          } else {
+            errEl.classList.add("hidden");
+          }
+        }
+
+        function showDash() {
+          $("authGate").classList.add("hidden");
+          $("dashApp").classList.remove("hidden");
+        }
+
+        function renderDist(elId, items, opts = {}) {
+          const el = $(elId);
+          if (!items || !items.length) {
+            el.innerHTML = `<div class="empty">${esc(opts.emptyText || "暂无数据")}</div>`;
+            return;
+          }
+          const maxVal = Math.max(1, ...items.map((i) => i.count));
+          const sumVal = Math.max(1, items.reduce((a, b) => a + b.count, 0));
+          el.innerHTML =
+            (opts.title ? `<div class="meta-sub" style="margin-top:4px">${esc(opts.title)}</div>` : "") +
+            items
+              .map((it) => {
+                const pct = Math.round((it.count / sumVal) * 100);
+                const w = Math.max(4, Math.round((it.count / maxVal) * 100));
+                return `
+                  <div class="dist-item">
+                    <div class="dist-row">
+                      <span class="dist-name" title="${esc(it.label)}">${esc(it.label)}</span>
+                      <span class="dist-num">${it.count} (${pct}%)</span>
+                    </div>
+                    <div class="dist-track"><div class="dist-bar ${opts.warn ? "warn" : ""}" style="width:${w}%"></div></div>
+                  </div>
+                `;
+              })
+              .join("");
+        }
+
+        function renderHourChart(buckets) {
+          const el = $("hourChart");
+          const maxVal = Math.max(1, ...buckets.map((b) => b.events));
+          el.innerHTML = buckets
+            .map((b) => {
+              const h = b.events > 0 ? Math.max(8, Math.round((b.events / maxVal) * 118)) : 2;
+              const tip = `${b.hour}:00-${b.hour}:59｜事件 ${b.events}｜录制 ${b.recordings} 场｜活跃设备 ${b.activeClients}`;
+              const lbl = Number(b.hour) % 3 === 0 ? b.hour : "";
+              return `
+                <div class="bar-col" title="${esc(tip)}">
+                  <div class="bar-fill" style="height:${h}px;opacity:${b.events > 0 ? 1 : 0.25}"></div>
+                  <div class="bar-lbl">${lbl}</div>
+                </div>
+              `;
+            })
+            .join("");
+        }
+
+        function renderDayChart(buckets) {
+          const el = $("dayChart");
+          const maxVal = Math.max(1, ...buckets.map((b) => Math.max(b.recordings, b.activeClients)));
+          el.innerHTML = buckets
+            .map((b) => {
+              const metric = b.recordings > 0 ? b.recordings : b.activeClients;
+              const h = metric > 0 ? Math.max(10, Math.round((metric / maxVal) * 118)) : 2;
+              const tip = `${b.date}｜活跃设备 ${b.activeClients}｜录制 ${b.recordings} 场 (${b.audioMinutes} 分钟)｜转写成功 ${b.transcribeOk} / 失败 ${b.transcribeFail}`;
+              const shortDate = b.date.slice(5);
+              return `
+                <div class="bar-col" title="${esc(tip)}">
+                  <div class="bar-fill blue" style="height:${h}px;opacity:${metric > 0 ? 1 : 0.25}"></div>
+                  <div class="bar-lbl">${buckets.length <= 10 || Number(shortDate.slice(3)) % 5 === 0 ? shortDate : ""}</div>
+                </div>
+              `;
+            })
+            .join("");
+        }
+
+        function renderOverview(data) {
+          const k = data.kpi;
+          $("updatedMeta").textContent = `更新时间：${data.generatedAtCst} (UTC+8) · 总事件 ${k.totalEvents} 条`;
+
+          const srClass =
+            k.transcribeSuccessRate == null ? "" : k.transcribeSuccessRate >= 95 ? "good" : k.transcribeSuccessRate >= 85 ? "warn" : "bad";
+          const fbClass =
+            k.feedbackPositiveRate == null ? "" : k.feedbackPositiveRate >= 80 ? "good" : k.feedbackPositiveRate >= 60 ? "warn" : "bad";
+
+          $("kpiGrid").innerHTML = [
+            {
+              label: "DAU / WAU（活跃设备）",
+              val: `${k.dau} / ${k.wau}`,
+              sub: `所选周期独立设备：${k.activeClients}`,
+              cls: "good",
+            },
+            {
+              label: "总录制场次 / 时长",
+              val: `${k.totalRecordings} 场`,
+              sub: `累计 ${k.totalAudioMinutes} 分钟（启动 ${k.recordStarts} 次）`,
+              cls: "",
+            },
+            {
+              label: "转写成功率",
+              val: k.transcribeSuccessRate == null ? "—" : `${k.transcribeSuccessRate}%`,
+              sub: `成功 ${k.transcribeComplete} · 失败 ${k.transcribeFailed}`,
+              cls: srClass,
+            },
+            {
+              label: "平均转写速度 (RTF)",
+              val: k.avgRtf == null ? "—" : `${k.avgRtf}x`,
+              sub: k.medianTranscribeSec == null ? "越小越快（<0.3x 极速）" : `中位耗时 ${k.medianTranscribeSec}s`,
+              cls: k.avgRtf != null && k.avgRtf <= 0.35 ? "good" : "",
+            },
+            {
+              label: "用户好评率",
+              val: k.feedbackPositiveRate == null ? "—" : `${k.feedbackPositiveRate}%`,
+              sub: `👍 ${k.feedbackUp} · 👎 ${k.feedbackDown}（共 ${k.feedbackTotal} 条）`,
+              cls: fbClass,
+            },
+            {
+              label: "声纹认人 & 静音告警",
+              val: `${k.voiceprintAutoHits} 次命中`,
+              sub: `保存声纹 ${k.voiceprintSaves} 次 · 静音告警 ${k.silentWarnings}`,
+              cls: k.silentWarnings > 0 ? "warn" : "",
+            },
+          ]
+            .map(
+              (c) => `
+                <div class="kpi">
+                  <div class="kpi-label">${esc(c.label)}</div>
+                  <div class="kpi-val ${c.cls}">${esc(c.val)}</div>
+                  <div class="kpi-sub">${esc(c.sub)}</div>
+                </div>
+              `
+            )
+            .join("");
+
+          renderHourChart(data.activityByHour || []);
+          renderDayChart(data.activityByDay || []);
+
+          const d = data.distributions || {};
+          renderDist("distPlatform", d.platforms, { title: "操作系统", emptyText: "暂无设备数据" });
+          renderDist("distVersion", d.appVersions, { title: "客户端版本", emptyText: "暂无版本数据" });
+          renderDist("distMode", d.recordModes, { title: "录音模式", emptyText: "暂无录音模式数据" });
+          renderDist("distEngine", d.asrEngines, { title: "语音识别引擎", emptyText: "暂无转写记录" });
+          renderDist("distExport", d.exports, { title: "导出与微信复制", emptyText: "暂无导出记录" });
+          renderDist("distTrigger", d.recordTriggers, { title: "开录触发方式", emptyText: "暂无开录记录" });
+
+          $("fbHeadMeta").textContent = `👍 ${k.feedbackUp} / 👎 ${k.feedbackDown}`;
+          renderDist("distFeedbackTags", d.feedbackTags, { title: "偏差标签排行", emptyText: "暂无负面偏差标签", warn: true });
+
+          const fbFeed = $("feedbackFeed");
+          const fbs = data.recentFeedback || [];
+          if (!fbs.length) {
+            fbFeed.innerHTML = `<div class="empty">所选周期内暂无用户效果反馈</div>`;
+          } else {
+            fbFeed.innerHTML = fbs
+              .map(
+                (f) => `
+                  <div class="feed-item">
+                    <div class="feed-top">
+                      <span class="badge ${f.rating === "up" ? "up" : "down"}">${f.rating === "up" ? "👍 很准" : "👎 有偏差"}</span>
+                      <span class="meta-sub">${esc(f.timeCst)} · ${esc(f.platform)} ${esc(f.appVersion)} · #${esc(f.clientIdShort)}</span>
+                    </div>
+                    ${f.tags && f.tags.length ? `<div class="feed-tags">${f.tags.map((t) => `<span class="badge warn">${esc(t)}</span>`).join("")}</div>` : ""}
+                    ${f.note ? `<div class="feed-note">${esc(f.note)}</div>` : ""}
+                    <div class="meta-sub">${[f.engine, f.mode, f.audioSec ? Math.round(f.audioSec) + "s" : "", f.speakersCount ? f.speakersCount + "人" : ""].filter(Boolean).join(" · ")}</div>
+                  </div>
+                `
+              )
+              .join("");
+          }
+
+          const issues = data.recentIssues || [];
+          $("issueHeadMeta").textContent = `最近 ${issues.length} 条异常/告警`;
+          renderDist("distErrors", d.errorReasons, { title: "报错原因分布", emptyText: "所选周期内无失败报错 🎉", warn: true });
+
+          const issueFeed = $("issueFeed");
+          if (!issues.length) {
+            issueFeed.innerHTML = `<div class="empty">运行非常稳定，暂无失败或静音告警</div>`;
+          } else {
+            issueFeed.innerHTML = issues
+              .map(
+                (it) => `
+                  <div class="feed-item">
+                    <div class="feed-top">
+                      <span class="badge ${it.type === "silent_warning" ? "warn" : "down"}">${esc(it.stage)} · ${esc(it.errorCode)}</span>
+                      <span class="meta-sub">${esc(it.timeCst)} · ${esc(it.platform)} ${esc(it.appVersion)} · #${esc(it.clientIdShort)}</span>
+                    </div>
+                    <div class="meta-sub">事件类型：${esc(it.type)}${it.engine ? " · 引擎：" + esc(it.engine) : ""}${it.audioSec ? " · 时长：" + it.audioSec + "s" : ""}</div>
+                  </div>
+                `
+              )
+              .join("");
+          }
+        }
+
+        async function loadDashboard() {
+          if (!state.token) {
+            showGate("");
+            return;
+          }
+          try {
+            const url = `${API_BASE}/overview?range=${encodeURIComponent(state.range)}&include_dev=${state.includeDev ? "true" : "false"}&t=${Date.now()}`;
+            const resp = await fetch(url, {
+              headers: { Authorization: `Bearer ${state.token}` },
+            });
+            if (resp.status === 401 || resp.status === 403 || resp.status === 503) {
+              const detail = await resp.text();
+              state.token = "";
+              sessionStorage.removeItem(STORE_KEY);
+              localStorage.removeItem(STORE_KEY);
+              showGate(`鉴权未通过 (${resp.status})：${detail.slice(0, 120)}`);
+              return;
+            }
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            showDash();
+            renderOverview(data);
+          } catch (err) {
+            $("updatedMeta").textContent = `加载失败：${err.message || err}`;
+          }
+        }
+
+        $("loginForm").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const tok = $("tokenInput").value.trim();
+          if (!tok) return;
+          state.token = tok;
+          if ($("rememberChk").checked) {
+            localStorage.setItem(STORE_KEY, tok);
+          } else {
+            sessionStorage.setItem(STORE_KEY, tok);
+            localStorage.removeItem(STORE_KEY);
+          }
+          await loadDashboard();
+        });
+
+        $("rangeSeg").querySelectorAll("button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            $("rangeSeg").querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+            btn.classList.add("active");
+            state.range = btn.getAttribute("data-range") || "7d";
+            void loadDashboard();
+          });
+        });
+
+        $("btnToggleDev").addEventListener("click", () => {
+          state.includeDev = !state.includeDev;
+          const btn = $("btnToggleDev");
+          btn.classList.toggle("active", state.includeDev);
+          btn.textContent = state.includeDev ? "包含自测流量" : "已剔除自测流量";
+          void loadDashboard();
+        });
+
+        $("btnRefresh").addEventListener("click", () => void loadDashboard());
+        $("btnLogout").addEventListener("click", () => {
+          state.token = "";
+          sessionStorage.removeItem(STORE_KEY);
+          localStorage.removeItem(STORE_KEY);
+          $("tokenInput").value = "";
+          showGate("");
+        });
+
+        if (state.token) {
+          void loadDashboard();
+        } else {
+          showGate("");
+        }
+      })();
+    </script>
+  </body>
+</html>

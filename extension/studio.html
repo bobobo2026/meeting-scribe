@@ -86,6 +86,7 @@
           </div>
           <div class="banner-actions">
             <button id="btnDismissUpdate" class="btn btn-ghost" type="button">稍后</button>
+            <button id="btnEnableAutoUpdate" class="btn btn-ghost hidden" type="button">开启自动静默更新</button>
             <button id="btnInstallUpdate" class="btn btn-primary" type="button">更新并重启</button>
           </div>
         </div>
@@ -150,6 +151,20 @@
             <div class="meter-track"><div id="remoteMeterFill" class="meter-fill remote"></div></div>
             <span id="remoteDbText" class="meter-tag">待机</span>
           </div>
+        </div>
+
+        <div id="micDeviceBar" class="mic-device-bar hidden">
+          <div class="mic-device-left">
+            <span class="mic-device-label">当前麦克风</span>
+            <select id="micDeviceSelect" class="mic-device-select" aria-label="切换录音麦克风"></select>
+            <button id="btnRefreshMicDevices" class="btn btn-ghost btn-xs mic-refresh-btn" type="button" title="重新检测音频输入设备">刷新</button>
+          </div>
+          <span id="micDeviceHint" class="mic-device-hint"></span>
+        </div>
+
+        <div id="micLowAlertBanner" class="mic-alert hidden" role="alert">
+          <span id="micLowAlertText" class="mic-alert-text"></span>
+          <button id="btnDismissMicAlert" class="mic-alert-close" type="button" aria-label="忽略提示">✕</button>
         </div>
 
         <div id="progressPanel" class="progress-panel hidden">
@@ -294,11 +309,49 @@
           </div>
 
           <div id="analysisContent" class="analysis-content"></div>
+
+          <div id="meetingFeedbackBar" class="feedback-bar hidden" aria-label="本次效果反馈">
+            <div class="feedback-row">
+              <span id="feedbackPromptText" class="feedback-prompt">本次转写与纪要效果如何？</span>
+              <div id="feedbackVoteBtns" class="feedback-btns">
+                <button id="btnFeedbackUp" class="fb-btn" type="button">👍 很准</button>
+                <button id="btnFeedbackDown" class="fb-btn" type="button">👎 有偏差</button>
+              </div>
+              <span id="feedbackDoneText" class="feedback-done hidden"></span>
+            </div>
+            <div id="feedbackDetailBox" class="feedback-detail hidden">
+              <div class="feedback-tags" id="feedbackTagsRow">
+                <button type="button" class="fb-tag" data-tag="typos">错别字较多</button>
+                <button type="button" class="fb-tag" data-tag="wrong_speaker">说话人分错</button>
+                <button type="button" class="fb-tag" data-tag="missing_remote_audio">没录到对方声音</button>
+                <button type="button" class="fb-tag" data-tag="missing_mic_audio">没录到我的声音</button>
+                <button type="button" class="fb-tag" data-tag="slow_speed">速度较慢</button>
+                <button type="button" class="fb-tag" data-tag="poor_summary">纪要不够准</button>
+                <button type="button" class="fb-tag" data-tag="other">其他</button>
+              </div>
+              <div class="feedback-note-row">
+                <input id="feedbackNoteInput" type="text" maxlength="140" placeholder="可选补充说明（请勿填会议隐私内容）" />
+                <button id="btnFeedbackSubmit" class="btn btn-primary btn-sm" type="button">提交</button>
+              </div>
+            </div>
+          </div>
         </section>
       </main>
     </div>
 
     <div id="statusMessage" class="status-banner hidden" role="status"></div>
+
+    <div id="exportToast" class="export-toast hidden" role="status" aria-live="polite">
+      <div id="exportToastIcon" class="export-toast-icon" aria-hidden="true"></div>
+      <div class="export-toast-body">
+        <div id="exportToastTitle" class="export-toast-title"></div>
+        <div id="exportToastDetail" class="export-toast-detail"></div>
+      </div>
+      <div class="export-toast-actions">
+        <button id="btnExportToastAction" class="btn btn-primary btn-sm export-toast-btn hidden" type="button"></button>
+        <button id="btnExportToastClose" class="export-toast-close" type="button" aria-label="关闭提示">✕</button>
+      </div>
+    </div>
 
     <!-- ============ History ============ -->
     <div id="historyModal" class="modal hidden">
@@ -437,6 +490,13 @@
                   </select>
                 </div>
               </div>
+              <div class="set-group">
+                <label class="set-row switch-row" for="cfgTelemetryEnabled">
+                  <div class="set-label">匿名产品体验改进统计<small>仅上报功能计数、耗时与反馈标签，绝不上传录音与逐字稿内容</small></div>
+                  <input id="cfgTelemetryEnabled" type="checkbox" checked />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
+              </div>
             </div>
 
             <!-- Recording -->
@@ -455,6 +515,10 @@
                 <input id="liveModeChk" type="checkbox" class="hidden" checked />
               </div>
               <div class="set-group">
+                <div id="cfgMicDeviceRow" class="set-row hidden">
+                  <label class="set-label" for="cfgMicDeviceSelect">输入麦克风<small>支持录音中随时切换，自动增益防音量过小</small></label>
+                  <select id="cfgMicDeviceSelect" class="set-input"></select>
+                </div>
                 <div class="set-row">
                   <label class="set-label" for="captureMode">录音来源<small>立即生效</small></label>
                   <select id="captureMode" class="set-input">
@@ -557,6 +621,13 @@
                 <button id="btnCheckUpdate" class="btn btn-ghost btn-sm hidden" type="button">检查更新</button>
               </div>
               <div id="nativeUpdateSettingsBlock" class="set-group hidden">
+                <div class="set-row">
+                  <div class="set-label">自动静默更新<small>每 2 小时自动检测并在后台静默下载，完成后仅提醒确认重启</small></div>
+                  <label class="switch">
+                    <input id="cfgAutoUpdateEnabled" type="checkbox" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
                 <div class="set-row stacked">
                   <label class="set-label" for="cfgUpdateFeedUrl">自定义更新源<small>留空使用官方更新源</small></label>
                   <input id="cfgUpdateFeedUrl" type="text" class="set-input" placeholder="留空即可" />
@@ -568,6 +639,48 @@
           <div class="modal-footer settings-footer">
             <button id="btnSaveSettings" class="btn btn-primary" type="button">保存</button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ First-Time Auto-Update Consent Modal ============ -->
+    <div id="autoUpdateConsentModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="autoUpdateConsentTitle">
+      <div class="modal-card modal-sm">
+        <div class="modal-head">
+          <h3 id="autoUpdateConsentTitle">开启自动静默更新</h3>
+          <button class="modal-close" data-close="autoUpdateConsentModal" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-hint">首次开启前请确认以下自动更新说明（后续无需再次确认，随时可在「设置 → 关于」关闭）：</p>
+          <ul class="consent-list">
+            <li>每 <strong>2 小时</strong>自动检测官方更新源是否有新版本。</li>
+            <li>发现新版本后将在<strong>后台静默下载</strong>并完成 SHA-256 与应用签名校验，<strong>不会打断录音或转写</strong>。</li>
+            <li>更新准备就绪且需要重启时，会弹出明确提示，仅在您<strong>点击确认后</strong>才立即重启应用（约 2 秒）。</li>
+            <li>所有本地历史录音、团队声纹库与个人配置均完整保留。</li>
+          </ul>
+        </div>
+        <div class="modal-footer">
+          <button id="btnCancelAutoUpdateConsent" class="btn btn-ghost" type="button">暂不开启</button>
+          <button id="btnConfirmAutoUpdateConsent" class="btn btn-primary" type="button">同意并开启自动更新</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ Update Ready Restart Confirmation Modal ============ -->
+    <div id="updateRestartModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="updateRestartTitle">
+      <div class="modal-card modal-sm">
+        <div class="modal-head">
+          <h3 id="updateRestartTitle">新版本已更新完成</h3>
+          <button class="modal-close" data-close="updateRestartModal" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="restart-ready-badge">✨ 已完成后台静默更新与安全校验</div>
+          <p id="updateRestartDesc" class="modal-hint">新版本已准备就绪，点击下方确认按钮将立即重启并生效（约 2 秒，您的录音、声纹与配置均完整保留）。</p>
+          <div id="updateRestartNotes" class="restart-notes hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btnDeferRestartUpdate" class="btn btn-ghost" type="button">稍后重启</button>
+          <button id="btnConfirmRestartUpdate" class="btn btn-primary" type="button">确认并立即重启</button>
         </div>
       </div>
     </div>

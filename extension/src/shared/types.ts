@@ -61,6 +61,15 @@ export interface MeetingRecord {
   audioUrl?: string;
   nativeSessionId?: string;
   diarizerModel?: string;
+  telemetryMeta?: {
+    engine?: string;
+    diarizerModel?: string;
+    audioSec?: number;
+    transcribeElapsedSec?: number;
+    summaryElapsedSec?: number;
+    rtf?: number;
+    vpAutoHitCount?: number;
+  };
 }
 
 export interface AppSettings {
@@ -69,6 +78,7 @@ export interface AppSettings {
   myName: string;
   language: string;
   liveTranscribeEnabled: boolean;
+  telemetryEnabled: boolean;
   cloudAsr: {
     apiBase: string;
     apiKey: string;
@@ -87,6 +97,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   myName: "我",
   language: "zh",
   liveTranscribeEnabled: true,
+  telemetryEnabled: true,
   cloudAsr: {
     apiBase: "https://api.siliconflow.cn/v1",
     apiKey: "",

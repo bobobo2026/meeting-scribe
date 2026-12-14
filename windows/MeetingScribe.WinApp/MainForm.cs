@@ -38,6 +38,7 @@ public sealed class MainForm : Form
     private readonly ToolStripMenuItem _autoRecordMenuItem;
     private readonly ToolStripMenuItem _updateMenuItem;
     private readonly System.Windows.Forms.Timer _stateTimer;
+    private readonly System.Windows.Forms.Timer _periodicUpdateTimer;
 
     private readonly Icon _normalIcon;
     private readonly Icon _recordingIcon;
@@ -46,6 +47,8 @@ public sealed class MainForm : Form
     private bool _allowRealExit;
     private int? _processingPercent;
     private string _processingLabel = string.Empty;
+    private string? _notifiedTrayAvailableVersion;
+    private string? _notifiedTrayReadyVersion;
 
     public MainForm()
     {
@@ -118,6 +121,7 @@ public sealed class MainForm : Form
             Visible = true,
         };
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
+        _trayIcon.BalloonTipClicked += (_, _) => ShowMainWindow();
 
         _stateTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _stateTimer.Tick += (_, _) =>
@@ -133,10 +137,23 @@ public sealed class MainForm : Form
             PushRecorderState();
         };
 
+        _periodicUpdateTimer = new System.Windows.Forms.Timer { Interval = 2 * 60 * 60 * 1000 };
+        _periodicUpdateTimer.Tick += async (_, _) =>
+        {
+            _ = _updater.CheckForUpdatesAsync(userInitiated: false);
+            var remoteUrl = Environment.GetEnvironmentVariable("MEETING_SCRIBE_STUDIO_URL");
+            if (string.IsNullOrWhiteSpace(remoteUrl)) remoteUrl = DefaultStudioRemoteUrl;
+            var didChange = await _localWeb.SyncFromCloudAsync(remoteUrl, TimeSpan.FromSeconds(5));
+            if (didChange)
+            {
+                RunOnUi(() => PushEvent(new Dictionary<string, object?> { ["type"] = "web_ui_updated" }));
+            }
+        };
+
         SetupMonitorsAndCallbacks();
 
         Load += async (_, _) => await InitializeAsync();
-        Activated += (_, _) => _updater.CheckIfStale(TimeSpan.FromHours(4));
+        Activated += (_, _) => _updater.CheckIfStale(TimeSpan.FromHours(2));
         FormClosing += OnMainFormClosing;
     }
 
@@ -173,10 +190,11 @@ public sealed class MainForm : Form
         _backend.OnEngineStateChange = snap => RunOnUi(() => PushLocalEngineState(snap));
 
         _updater.IsBusyRecordingProvider = () => _recorder.CurrentSnapshot().IsRecording;
-        _updater.OnStateChange = _ => RunOnUi(() =>
+        _updater.OnStateChange = snap => RunOnUi(() =>
         {
             UpdateTrayUi();
             PushUpdateStatus();
+            NotifyTrayForUpdateIfNeeded(snap);
         });
         _updater.OnWillTerminateForUpdate = () => RunOnUi(RequestCleanExit);
     }
@@ -238,6 +256,7 @@ public sealed class MainForm : Form
         await _localWeb.SyncFromCloudAsync(remoteUrl, TimeSpan.FromMilliseconds(1800));
         core.Navigate(_localWeb.StudioUrl);
 
+        _periodicUpdateTimer.Start();
         _ = Task.Run(async () =>
         {
             await Task.Delay(4000).ConfigureAwait(false);
@@ -269,6 +288,11 @@ public sealed class MainForm : Form
                             ["mode"] = snap.Mode,
                             ["title"] = snap.Title,
                             ["elapsedSec"] = snap.ElapsedSec,
+                            ["activeMicName"] = snap.ActiveMicName,
+                            ["activeMicUid"] = snap.ActiveMicUid,
+                            ["activeMicIsVirtual"] = snap.ActiveMicIsVirtual,
+                            ["activeMicMuted"] = snap.ActiveMicMuted,
+                            ["selectedMicUid"] = _recorder.PreferredMicUid,
                             ["tencentMeetingState"] = _tmMonitor.CurrentState().ToWireString(),
                             ["autoRecord"] = _tmMonitor.AutoRecordEnabled,
                             ["appVersion"] = _updater.CurrentVersion,
@@ -331,6 +355,7 @@ public sealed class MainForm : Form
                             ["title"] = info.Title,
                             ["mode"] = info.Mode,
                         });
+                        _updater.ResumeDeferredAutoStageIfNeeded();
                         break;
                     }
 
@@ -344,12 +369,52 @@ public sealed class MainForm : Form
                         break;
                     }
 
+                case "listAudioInputs":
+                    ReplyBridge(reqId, true, _recorder.ListAudioInputsPayload());
+                    break;
+
+                case "setAudioInput":
+                    {
+                        var uid = hasPayload && payloadEl.TryGetProperty("uid", out var u) && u.ValueKind == JsonValueKind.String ? (u.GetString() ?? "") : "";
+                        try
+                        {
+                            var info = _recorder.SetPreferredMicDevice(uid);
+                            PushRecorderState();
+                            ReplyBridge(reqId, true, info);
+                        }
+                        catch (Exception ex)
+                        {
+                            ReplyBridge(reqId, false, null, $"切换麦克风失败：{ex.Message}");
+                        }
+                        break;
+                    }
+
                 case "saveFile":
                     {
                         var filename = hasPayload && payloadEl.TryGetProperty("filename", out var fn) ? (fn.GetString() ?? "会议纪要.md") : "会议纪要.md";
                         var textContent = hasPayload && payloadEl.TryGetProperty("textContent", out var tc) && tc.ValueKind == JsonValueKind.String ? tc.GetString() : null;
+                        var base64Content = hasPayload && payloadEl.TryGetProperty("base64Content", out var b64) && b64.ValueKind == JsonValueKind.String ? b64.GetString() : null;
                         var sessionId = hasPayload && payloadEl.TryGetProperty("sessionId", out var sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
-                        HandleSaveFile(reqId, filename, textContent, sessionId);
+                        var saveAs = hasPayload && payloadEl.TryGetProperty("saveAs", out var sa) && sa.ValueKind == JsonValueKind.True;
+                        var directToDownloads = hasPayload && payloadEl.TryGetProperty("directToDownloads", out var dtd)
+                            ? dtd.ValueKind != JsonValueKind.False
+                            : !saveAs;
+                        var autoReveal = !hasPayload || !payloadEl.TryGetProperty("autoReveal", out var ar) || ar.ValueKind != JsonValueKind.False;
+                        HandleSaveFile(reqId, filename, textContent, base64Content, sessionId, directToDownloads, autoReveal);
+                        break;
+                    }
+
+                case "revealInFolder":
+                    {
+                        var rawPath = hasPayload && payloadEl.TryGetProperty("path", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString() : null;
+                        if (TryRevealInExplorer(rawPath))
+                        {
+                            ReplyBridge(reqId, true, new Dictionary<string, object?> { ["revealed"] = true });
+                        }
+                        else
+                        {
+                            ReplyBridge(reqId, false, null, "无法打开该位置：文件不存在或不在允许的导出目录中");
+                        }
                         break;
                     }
 
@@ -393,6 +458,26 @@ public sealed class MainForm : Form
                     }
                     break;
 
+                case "applyStagedUpdate":
+                    try
+                    {
+                        _ = _updater.ApplyStagedUpdateAsync();
+                        ReplyBridge(reqId, true, new Dictionary<string, object?> { ["started"] = true });
+                    }
+                    catch (Exception ex)
+                    {
+                        ReplyBridge(reqId, false, null, ex.Message);
+                    }
+                    break;
+
+                case "setAutoUpdate":
+                    {
+                        var enabled = hasPayload && payloadEl.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True;
+                        _updater.SetAutoUpdateEnabled(enabled);
+                        ReplyBridge(reqId, true, _updater.CurrentSnapshot().ToDictionary());
+                        break;
+                    }
+
                 case "setUpdateFeedUrl":
                     {
                         var feedUrl = hasPayload && payloadEl.TryGetProperty("feedUrl", out var f) ? f.GetString() : null;
@@ -417,46 +502,124 @@ public sealed class MainForm : Form
         catch { }
     }
 
-    private void HandleSaveFile(string reqId, string filename, string? textContent, string? sessionId)
+    private static bool TryRevealInExplorer(string? rawPath)
     {
+        var safePath = ExportFileHelper.ValidateRevealPath(rawPath);
+        if (string.IsNullOrEmpty(safePath))
+        {
+            return false;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"/select,\"{safePath}\"",
+                UseShellExecute = true,
+            });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void WriteExportPayload(string destPath, string? textContent, string? base64Content, string? sessionId)
+    {
+        if (textContent != null)
+        {
+            File.WriteAllText(destPath, textContent, new UTF8Encoding(false));
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(base64Content))
+        {
+            var bytes = Convert.FromBase64String(base64Content);
+            File.WriteAllBytes(destPath, bytes);
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            if (!ExportFileHelper.IsValidSessionId(sessionId))
+            {
+                throw new InvalidOperationException("非法录音会话 ID");
+            }
+            var recDir = Path.Combine(AppPaths.RecordingsDir, sessionId);
+            string? src = null;
+            foreach (var name in new[] { "mixed.wav", "remote.wav", "mic.wav" })
+            {
+                var p = Path.Combine(recDir, name);
+                if (File.Exists(p)) { src = p; break; }
+            }
+            if (src == null)
+            {
+                throw new FileNotFoundException("未找到原始录音文件");
+            }
+            File.Copy(src, destPath, overwrite: true);
+            return;
+        }
+        throw new InvalidOperationException("缺少可导出的内容");
+    }
+
+    private void HandleSaveFile(
+        string reqId,
+        string filename,
+        string? textContent,
+        string? base64Content,
+        string? sessionId,
+        bool directToDownloads,
+        bool autoReveal)
+    {
+        if (directToDownloads)
+        {
+            try
+            {
+                var downloadsDir = ExportFileHelper.GetDefaultDownloadsDir();
+                var destPath = ExportFileHelper.AllocateUniquePath(downloadsDir, filename);
+                WriteExportPayload(destPath, textContent, base64Content, sessionId);
+                ExportFileHelper.RegisterExportedPath(destPath);
+                var revealed = autoReveal && TryRevealInExplorer(destPath);
+                ReplyBridge(reqId, true, new Dictionary<string, object?>
+                {
+                    ["saved"] = true,
+                    ["path"] = destPath,
+                    ["filename"] = Path.GetFileName(destPath),
+                    ["folderName"] = ExportFileHelper.GetFolderDisplayName(destPath, downloadsDir),
+                    ["revealed"] = revealed,
+                });
+            }
+            catch (Exception ex)
+            {
+                ReplyBridge(reqId, false, null, $"保存失败：{ex.Message}");
+            }
+            return;
+        }
+
         using var dlg = new SaveFileDialog
         {
-            FileName = filename,
+            InitialDirectory = ExportFileHelper.GetDefaultDownloadsDir(),
+            FileName = ExportFileHelper.SanitizeFilename(filename),
             Filter = "所有文件 (*.*)|*.*",
             OverwritePrompt = true,
         };
         if (dlg.ShowDialog(this) != DialogResult.OK)
         {
-            ReplyBridge(reqId, true, new Dictionary<string, object?> { ["saved"] = false });
+            ReplyBridge(reqId, true, new Dictionary<string, object?> { ["saved"] = false, ["cancelled"] = true });
             return;
         }
         try
         {
-            if (textContent != null)
+            WriteExportPayload(dlg.FileName, textContent, base64Content, sessionId);
+            ExportFileHelper.RegisterExportedPath(dlg.FileName);
+            var revealed = autoReveal && TryRevealInExplorer(dlg.FileName);
+            ReplyBridge(reqId, true, new Dictionary<string, object?>
             {
-                File.WriteAllText(dlg.FileName, textContent, new UTF8Encoding(false));
-                ReplyBridge(reqId, true, new Dictionary<string, object?> { ["saved"] = true, ["path"] = dlg.FileName });
-                return;
-            }
-            if (!string.IsNullOrWhiteSpace(sessionId))
-            {
-                var recDir = Path.Combine(AppPaths.RecordingsDir, sessionId);
-                string? src = null;
-                foreach (var name in new[] { "mixed.wav", "remote.wav", "mic.wav" })
-                {
-                    var p = Path.Combine(recDir, name);
-                    if (File.Exists(p)) { src = p; break; }
-                }
-                if (src == null)
-                {
-                    ReplyBridge(reqId, false, null, "未找到原始录音文件");
-                    return;
-                }
-                File.Copy(src, dlg.FileName, overwrite: true);
-                ReplyBridge(reqId, true, new Dictionary<string, object?> { ["saved"] = true, ["path"] = dlg.FileName });
-                return;
-            }
-            ReplyBridge(reqId, false, null, "缺少可导出的内容");
+                ["saved"] = true,
+                ["path"] = dlg.FileName,
+                ["filename"] = Path.GetFileName(dlg.FileName),
+                ["folderName"] = ExportFileHelper.GetFolderDisplayName(dlg.FileName),
+                ["revealed"] = revealed,
+            });
         }
         catch (Exception ex)
         {
@@ -519,11 +682,41 @@ public sealed class MainForm : Form
             ["title"] = info.Title,
             ["mode"] = info.Mode,
         });
+        _updater.ResumeDeferredAutoStageIfNeeded();
+    }
+
+    private void NotifyTrayForUpdateIfNeeded(UpdateSnapshot snap)
+    {
+        if (_recorder.CurrentSnapshot().IsRecording) return;
+        if (snap.Phase == "ready_to_restart" && !string.IsNullOrEmpty(snap.ReadyVersion) && _notifiedTrayReadyVersion != snap.ReadyVersion)
+        {
+            _notifiedTrayReadyVersion = snap.ReadyVersion;
+            _trayIcon.ShowBalloonTip(
+                8000,
+                $"会议纪要助手 v{snap.ReadyVersion} 更新已完成",
+                "新版本已在后台下载校验就绪，点击此处确认即可立即重启生效。",
+                ToolTipIcon.Info);
+            return;
+        }
+        if (snap.Phase == "available" && !snap.AutoUpdateEnabled && !string.IsNullOrEmpty(snap.LatestVersion) && _notifiedTrayAvailableVersion != snap.LatestVersion)
+        {
+            _notifiedTrayAvailableVersion = snap.LatestVersion;
+            _trayIcon.ShowBalloonTip(
+                6000,
+                $"发现新版本 v{snap.LatestVersion}",
+                "点击此处打开主窗口查看更新说明并一键升级。",
+                ToolTipIcon.Info);
+        }
     }
 
     private async Task CheckForUpdatesInteractiveAsync()
     {
         var cur = _updater.CurrentSnapshot();
+        if (cur.Phase == "ready_to_restart")
+        {
+            PromptRestartStagedUpdate(cur);
+            return;
+        }
         if (cur.Phase == "available")
         {
             PromptInstallUpdate(cur);
@@ -533,7 +726,11 @@ public sealed class MainForm : Form
         var snap = await _updater.CheckForUpdatesAsync(userInitiated: true);
         RunOnUi(() =>
         {
-            if (snap.Phase == "available")
+            if (snap.Phase == "ready_to_restart")
+            {
+                PromptRestartStagedUpdate(snap);
+            }
+            else if (snap.Phase == "available")
             {
                 PromptInstallUpdate(snap);
             }
@@ -547,6 +744,23 @@ public sealed class MainForm : Form
                     snap.Phase == "error" ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             }
         });
+    }
+
+    private void PromptRestartStagedUpdate(UpdateSnapshot snap)
+    {
+        ShowMainWindow();
+        var ver = snap.ReadyVersion ?? snap.LatestVersion ?? "";
+        var notes = string.IsNullOrWhiteSpace(snap.Notes) ? "" : $"\n\n更新内容：\n{snap.Notes}";
+        var res = MessageBox.Show(
+            this,
+            $"新版本 v{ver} 已在后台静默下载并校验完成。\n点击「是」将立即重启应用并生效（约 2 秒，您的录音、声纹与配置均完整保留）。{notes}",
+            $"新版本 v{ver} 已更新完成",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Information);
+        if (res == DialogResult.Yes)
+        {
+            try { _ = _updater.ApplyStagedUpdateAsync(); } catch { }
+        }
     }
 
     private void PromptInstallUpdate(UpdateSnapshot snap)
@@ -587,6 +801,14 @@ public sealed class MainForm : Form
         {
             tip = "腾讯会议纪要助手 · 腾讯会议通话中";
         }
+        else if (upd.Phase == "ready_to_restart")
+        {
+            tip = $"腾讯会议纪要助手 · v{upd.ReadyVersion ?? upd.LatestVersion} 待重启";
+        }
+        else if (upd.Phase == "available")
+        {
+            tip = $"腾讯会议纪要助手 · 发现新版 v{upd.LatestVersion}";
+        }
         else
         {
             tip = $"腾讯会议纪要助手 v{_updater.CurrentVersion}";
@@ -618,6 +840,7 @@ public sealed class MainForm : Form
 
         _updateMenuItem.Text = upd.Phase switch
         {
+            "ready_to_restart" => $"✨ 新版本 v{upd.ReadyVersion ?? upd.LatestVersion} 已就绪（点击立即重启）",
             "available" => $"⬆️ 发现新版本 v{upd.LatestVersion}（立即更新）",
             "checking" => "🔄 正在检查更新...",
             "downloading" => $"⬇️ 正在下载更新 ({upd.DownloadProgress}%)...",
@@ -665,6 +888,10 @@ public sealed class MainForm : Form
             ["elapsedSec"] = snap.ElapsedSec,
             ["micLevel"] = snap.MicLevel,
             ["remoteLevel"] = snap.RemoteLevel,
+            ["activeMicName"] = snap.ActiveMicName,
+            ["activeMicUid"] = snap.ActiveMicUid,
+            ["activeMicIsVirtual"] = snap.ActiveMicIsVirtual,
+            ["activeMicMuted"] = snap.ActiveMicMuted,
         });
     }
 
@@ -728,6 +955,7 @@ public sealed class MainForm : Form
     private void CleanupBeforeExit()
     {
         _stateTimer.Stop();
+        _periodicUpdateTimer.Stop();
         _tmMonitor.Stop();
         if (_recorder.CurrentSnapshot().IsRecording)
         {

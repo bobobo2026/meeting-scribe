@@ -6,8 +6,11 @@ import {
   exportToMarkdown,
   exportToSrt,
   exportToTxt,
+  extractFilenameFromPath,
+  extractFolderLabelFromPath,
   formatMmSs,
   formatSrtTime,
+  getRevealButtonLabel,
   sanitizeFilename,
 } from "../src/shared/exporters";
 import type { MeetingRecord } from "../src/shared/types";
@@ -95,5 +98,20 @@ describe("exporters", () => {
     expect(summaryText).toContain("【核心摘要】");
     expect(summaryText).toContain("【待办行动项】");
     expect(summaryText).toContain("1. 【王总】由小李负责测试（本周五）");
+  });
+
+  it("extracts display filenames, folder labels, and platform reveal button labels", () => {
+    expect(getRevealButtonLabel("darwin")).toBe("在 Finder 中显示");
+    expect(getRevealButtonLabel("win32")).toBe("打开所在文件夹");
+    expect(getRevealButtonLabel("chrome")).toBe("打开下载文件夹");
+
+    expect(extractFilenameFromPath("/Users/alice/Downloads/周例会 (1).md", "fallback.md")).toBe("周例会 (1).md");
+    expect(extractFilenameFromPath("C:\\Users\\alice\\Downloads\\周例会.txt", "fallback.txt")).toBe("周例会.txt");
+    expect(extractFilenameFromPath("", "fallback.md")).toBe("fallback.md");
+
+    expect(extractFolderLabelFromPath("/Users/alice/Downloads/周例会.md")).toBe("下载");
+    expect(extractFolderLabelFromPath("C:\\Users\\alice\\Downloads\\周例会.md")).toBe("下载");
+    expect(extractFolderLabelFromPath("/Users/alice/Desktop/周例会.md")).toBe("Desktop");
+    expect(extractFolderLabelFromPath("/Users/alice/Desktop/周例会.md", "桌面")).toBe("桌面");
   });
 });

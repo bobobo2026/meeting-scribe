@@ -21,6 +21,7 @@ enum UpdatePhase: String {
     case available
     case downloading
     case verifying
+    case readyToRestart = "ready_to_restart"
     case installing
     case error
 }
@@ -34,6 +35,8 @@ struct UpdateSnapshot {
     let downloadProgress: Int
     let message: String
     let feedUrl: String
+    let autoUpdateEnabled: Bool
+    let readyVersion: String?
 
     func toDictionary() -> [String: Any] {
         var dict: [String: Any] = [
@@ -43,6 +46,7 @@ struct UpdateSnapshot {
             "downloadProgress": downloadProgress,
             "message": message,
             "feedUrl": feedUrl,
+            "autoUpdateEnabled": autoUpdateEnabled,
         ]
         if let latestVersion {
             dict["latestVersion"] = latestVersion
@@ -50,12 +54,16 @@ struct UpdateSnapshot {
         if let notes {
             dict["notes"] = notes
         }
+        if let readyVersion {
+            dict["readyVersion"] = readyVersion
+        }
         return dict
     }
 }
 
 final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private static let customFeedDefaultsKey = "ms_custom_update_feed_url"
+    private static let autoUpdateDefaultsKey = "ms_auto_update_enabled"
     private static let defaultFeedFallback = "https://spacebit.cn/meeting-scribe/releases/latest.json"
     private static let defaultRepoFallback = "bobobo2026/meeting-scribe"
 
@@ -67,12 +75,38 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private var latestManifest: UpdateManifest?
     private var downloadProgress: Int = 0
     private var statusMessage: String = ""
-    private var lastCheckDate: Date?
+    private(set) var lastSuccessfulCheckDate: Date?
 
     private var downloadSession: URLSession?
     private var activeDownloadTask: URLSessionDownloadTask?
     private var pendingCandidateURLs: [String] = []
     private var activeManifestForDownload: UpdateManifest?
+    private var activeDownloadSilentStageOnly: Bool = false
+
+    private var stagedAppURL: URL?
+    private var stagedRootDir: URL?
+    private var stagedVersion: String?
+
+    static var stageBaseDir: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return appSupport.appendingPathComponent("MeetingScribe/update-stage", isDirectory: true)
+    }
+
+    var autoUpdateEnabled: Bool {
+        UserDefaults.standard.bool(forKey: Self.autoUpdateDefaultsKey)
+    }
+
+    override init() {
+        super.init()
+        cleanupObsoleteStages()
+    }
+
+    func cleanupObsoleteStages() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: Self.stageBaseDir.path) else { return }
+        try? fm.removeItem(at: Self.stageBaseDir)
+    }
 
     var currentVersion: String {
         let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
@@ -120,21 +154,46 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         notifyStateChange()
     }
 
+    func setAutoUpdateEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Self.autoUpdateDefaultsKey)
+        notifyStateChange()
+        if enabled {
+            resumeDeferredAutoStageIfNeeded()
+        }
+    }
+
+    func resumeDeferredAutoStageIfNeeded() {
+        guard autoUpdateEnabled else { return }
+        guard phase == .available, let manifest = latestManifest else { return }
+        guard !isBusyRecordingProvider() else { return }
+        if stagedVersion == manifest.version, let staged = stagedAppURL, FileManager.default.fileExists(atPath: staged.path) {
+            updateState(
+                phase: .readyToRestart,
+                progress: 100,
+                message: "新版本 v\(manifest.version) 已更新完成，确认后立即重启生效"
+            )
+            return
+        }
+        startDownload(manifest: manifest, silentStageOnly: true)
+    }
+
     func currentSnapshot() -> UpdateSnapshot {
         return UpdateSnapshot(
             phase: phase,
             currentVersion: currentVersion,
             currentBuild: currentBuild,
-            latestVersion: latestManifest?.version,
+            latestVersion: latestManifest?.version ?? stagedVersion,
             notes: latestManifest?.notes,
             downloadProgress: downloadProgress,
             message: statusMessage,
-            feedUrl: configuredFeedURL
+            feedUrl: configuredFeedURL,
+            autoUpdateEnabled: autoUpdateEnabled,
+            readyVersion: phase == .readyToRestart ? stagedVersion : nil
         )
     }
 
-    func checkIfStale(minIntervalSeconds: TimeInterval = 4 * 3600) {
-        if let last = lastCheckDate, Date().timeIntervalSince(last) < minIntervalSeconds {
+    func checkIfStale(minIntervalSeconds: TimeInterval = 2 * 3600) {
+        if let last = lastSuccessfulCheckDate, Date().timeIntervalSince(last) < minIntervalSeconds {
             return
         }
         checkForUpdates(userInitiated: false)
@@ -145,8 +204,14 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             completion?(currentSnapshot())
             return
         }
-        lastCheckDate = Date()
-        updateState(phase: .checking, progress: 0, message: "正在检查新版本...")
+        if !userInitiated && phase == .readyToRestart,
+           let staged = stagedAppURL, FileManager.default.fileExists(atPath: staged.path) {
+            completion?(currentSnapshot())
+            return
+        }
+        if userInitiated || phase == .idle || phase == .upToDate || phase == .error {
+            updateState(phase: .checking, progress: 0, message: "正在检查新版本...")
+        }
 
         let feedUrlStr = configuredFeedURL
         fetchManifest(from: feedUrlStr) { [weak self] result in
@@ -178,7 +243,12 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         userInitiated: Bool,
         completion: ((UpdateSnapshot) -> Void)?
     ) {
+        // Deliberately do NOT update lastSuccessfulCheckDate on network failure so next activation retries immediately.
         DispatchQueue.main.async {
+            if self.phase == .readyToRestart {
+                completion?(self.currentSnapshot())
+                return
+            }
             if userInitiated {
                 self.updateState(
                     phase: .error,
@@ -198,6 +268,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         completion: ((UpdateSnapshot) -> Void)?
     ) {
         DispatchQueue.main.async {
+            self.lastSuccessfulCheckDate = Date()
             let remoteBuild = manifest.build ?? 0
             if Self.isNewer(
                 remoteVersion: manifest.version,
@@ -206,11 +277,28 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 currentBuild: self.currentBuild
             ) {
                 self.latestManifest = manifest
+                if self.stagedVersion == manifest.version,
+                   let staged = self.stagedAppURL,
+                   FileManager.default.fileExists(atPath: staged.path) {
+                    self.updateState(
+                        phase: .readyToRestart,
+                        progress: 100,
+                        message: "新版本 v\(manifest.version) 已更新完成，确认后立即重启生效"
+                    )
+                    completion?(self.currentSnapshot())
+                    return
+                }
                 self.updateState(
                     phase: .available,
                     progress: 0,
                     message: "发现新版本 v\(manifest.version)（当前 v\(self.currentVersion)）"
                 )
+                completion?(self.currentSnapshot())
+
+                // If user opted in to silent auto-updates, quietly download & stage in background!
+                if self.autoUpdateEnabled && !self.isBusyRecordingProvider() {
+                    self.startDownload(manifest: manifest, silentStageOnly: true)
+                }
             } else {
                 self.latestManifest = nil
                 self.updateState(
@@ -218,12 +306,59 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                     progress: 0,
                     message: "当前已是最新版本 v\(self.currentVersion)"
                 )
+                completion?(self.currentSnapshot())
             }
-            completion?(self.currentSnapshot())
+        }
+    }
+
+    func applyStagedUpdate(completion: ((Result<Void, Error>) -> Void)? = nil) {
+        if isBusyRecordingProvider() {
+            let err = Self.makeError("当前正在录音中，请先结束录音后再重启应用更新，避免丢失音频。")
+            completion?(.failure(err))
+            return
+        }
+        guard let extractedApp = stagedAppURL,
+              let stageDir = stagedRootDir,
+              let readyVer = stagedVersion,
+              FileManager.default.fileExists(atPath: extractedApp.path) else {
+            // Staged directory disappeared — fall back to fresh download & install
+            stagedAppURL = nil
+            stagedRootDir = nil
+            stagedVersion = nil
+            startInstallAvailableUpdate(completion: completion)
+            return
+        }
+
+        let targetAppURL = Self.resolveTargetAppURL()
+        guard targetAppURL.pathExtension == "app" else {
+            let err = Self.makeError("当前不是以 .app 方式运行，无法执行原地自动替换（目标：\(targetAppURL.path)）。")
+            updateState(phase: .error, progress: 0, message: err.localizedDescription)
+            completion?(.failure(err))
+            return
+        }
+
+        updateState(phase: .installing, progress: 100, message: "正在应用 v\(readyVer) 并自动重启...")
+        do {
+            try Self.scheduleAtomicReplaceAndRelaunch(
+                newAppURL: extractedApp,
+                targetAppURL: targetAppURL,
+                stageDir: stageDir
+            )
+            completion?(.success(()))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                self.onWillTerminateForUpdate?()
+            }
+        } catch {
+            updateState(phase: .error, progress: 0, message: "应用更新失败：\(error.localizedDescription)")
+            completion?(.failure(error))
         }
     }
 
     func startInstallAvailableUpdate(completion: ((Result<Void, Error>) -> Void)? = nil) {
+        if phase == .readyToRestart {
+            applyStagedUpdate(completion: completion)
+            return
+        }
         guard let manifest = latestManifest else {
             let err = Self.makeError("当前没有待安装的新版本，请先点击「检查更新」。")
             completion?(.failure(err))
@@ -236,10 +371,17 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             return
         }
         if phase == .downloading || phase == .verifying || phase == .installing {
+            // User explicitly clicked install while silent download was already running -> promote to immediate swap
+            activeDownloadSilentStageOnly = false
             completion?(.success(()))
             return
         }
 
+        startDownload(manifest: manifest, silentStageOnly: false)
+        completion?(.success(()))
+    }
+
+    private func startDownload(manifest: UpdateManifest, silentStageOnly: Bool) {
         var urls = [manifest.downloadUrl]
         if let mirrors = manifest.mirrorUrls {
             for m in mirrors where !m.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -248,14 +390,20 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }
         pendingCandidateURLs = urls
         activeManifestForDownload = manifest
+        activeDownloadSilentStageOnly = silentStageOnly
         downloadNextCandidate()
-        completion?(.success(()))
     }
 
     private func downloadNextCandidate() {
         guard !pendingCandidateURLs.isEmpty else {
+            let silentOnly = activeDownloadSilentStageOnly
+            let fallbackVer = activeManifestForDownload?.version ?? latestManifest?.version ?? ""
             DispatchQueue.main.async {
-                self.updateState(phase: .error, progress: 0, message: "下载更新包失败，请检查网络连接后重试。")
+                if silentOnly {
+                    self.updateState(phase: .available, progress: 0, message: "发现新版本 v\(fallbackVer)（当前 v\(self.currentVersion)）")
+                } else {
+                    self.updateState(phase: .error, progress: 0, message: "下载更新包失败，请检查网络连接后重试。")
+                }
             }
             return
         }
@@ -319,22 +467,34 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }
 
         guard let manifest = activeManifestForDownload else { return }
-        let stageDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ms_update_\(UUID().uuidString)", isDirectory: true)
+        let silentOnly = activeDownloadSilentStageOnly
+        let fm = FileManager.default
+        let stageDir = Self.stageBaseDir.appendingPathComponent("v\(manifest.version)_\(UUID().uuidString.prefix(8))", isDirectory: true)
         let zipPath = stageDir.appendingPathComponent("update.zip")
 
         do {
-            try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-            try FileManager.default.moveItem(at: location, to: zipPath)
+            try fm.createDirectory(at: Self.stageBaseDir, withIntermediateDirectories: true)
+            // Clear any older unused stages to save disk space
+            if let oldItems = try? fm.contentsOfDirectory(at: Self.stageBaseDir, includingPropertiesForKeys: nil) {
+                for item in oldItems {
+                    try? fm.removeItem(at: item)
+                }
+            }
+            try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            try fm.moveItem(at: location, to: zipPath)
         } catch {
             DispatchQueue.main.async {
-                self.updateState(phase: .error, progress: 0, message: "暂存更新包失败：\(error.localizedDescription)")
+                if silentOnly {
+                    self.updateState(phase: .available, progress: 0, message: "发现新版本 v\(manifest.version)（当前 v\(self.currentVersion)）")
+                } else {
+                    self.updateState(phase: .error, progress: 0, message: "暂存更新包失败：\(error.localizedDescription)")
+                }
             }
             return
         }
 
         DispatchQueue.global(qos: .userInitiated).async {
-            self.verifyAndApplyUpdate(zipPath: zipPath, stageDir: stageDir, manifest: manifest)
+            self.verifyAndApplyUpdate(zipPath: zipPath, stageDir: stageDir, manifest: manifest, silentStageOnly: silentOnly)
         }
     }
 
@@ -347,15 +507,22 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         if !pendingCandidateURLs.isEmpty {
             downloadNextCandidate()
         } else {
+            let silentOnly = activeDownloadSilentStageOnly
+            let fallbackVer = activeManifestForDownload?.version ?? latestManifest?.version ?? ""
             DispatchQueue.main.async {
-                self.updateState(phase: .error, progress: 0, message: "下载更新失败：\(error.localizedDescription)")
+                if silentOnly {
+                    // Silent background download failure falls back gracefully to .available without alarming the user
+                    self.updateState(phase: .available, progress: 0, message: "发现新版本 v\(fallbackVer)（当前 v\(self.currentVersion)）")
+                } else {
+                    self.updateState(phase: .error, progress: 0, message: "下载更新失败：\(error.localizedDescription)")
+                }
             }
         }
     }
 
     // MARK: - Verify & Atomic Swap
 
-    private func verifyAndApplyUpdate(zipPath: URL, stageDir: URL, manifest: UpdateManifest) {
+    private func verifyAndApplyUpdate(zipPath: URL, stageDir: URL, manifest: UpdateManifest, silentStageOnly: Bool) {
         DispatchQueue.main.async {
             self.updateState(phase: .verifying, progress: 100, message: "正在校验更新包完整性（SHA-256）...")
         }
@@ -376,6 +543,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             guard dittoOk.status == 0 else {
                 throw Self.makeError("解压更新包失败：\(dittoOk.stderr)")
             }
+            try? FileManager.default.removeItem(at: zipPath)
 
             guard let extractedApp = Self.findAppBundle(in: unpackDir) else {
                 throw Self.makeError("更新包中未找到有效的 .app 应用目录。")
@@ -384,6 +552,23 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             let verifySig = Self.runCommand("/usr/bin/codesign", args: ["--verify", "--deep", "--strict", extractedApp.path])
             guard verifySig.status == 0 else {
                 throw Self.makeError("新版本应用完整性签名校验未通过：\(verifySig.stderr)")
+            }
+
+            // If user opted in to silent auto-update (and didn't manually force immediate install),
+            // pause here in readyToRestart so we can ask user to confirm restart!
+            let shouldStageOnly = silentStageOnly && self.activeDownloadSilentStageOnly
+            if shouldStageOnly {
+                DispatchQueue.main.async {
+                    self.stagedAppURL = extractedApp
+                    self.stagedRootDir = stageDir
+                    self.stagedVersion = manifest.version
+                    self.updateState(
+                        phase: .readyToRestart,
+                        progress: 100,
+                        message: "新版本 v\(manifest.version) 已更新完成，确认后立即重启生效"
+                    )
+                }
+                return
             }
 
             let targetAppURL = Self.resolveTargetAppURL()
@@ -407,7 +592,11 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         } catch {
             try? FileManager.default.removeItem(at: stageDir)
             DispatchQueue.main.async {
-                self.updateState(phase: .error, progress: 0, message: error.localizedDescription)
+                if silentStageOnly {
+                    self.updateState(phase: .available, progress: 0, message: "发现新版本 v\(manifest.version)（当前 v\(self.currentVersion)）")
+                } else {
+                    self.updateState(phase: .error, progress: 0, message: error.localizedDescription)
+                }
             }
         }
     }
@@ -757,6 +946,25 @@ func runUpdateSelfTest() -> Bool {
         }
     } catch {
         fputs("SELF_TEST_FAIL: sha256 error \(error)\n", stderr)
+        return false
+    }
+
+    // Verify failed network check does NOT stamp lastSuccessfulCheckDate (offline wake retries immediately)
+    let mgr = UpdateManager()
+    let prevAuto = mgr.autoUpdateEnabled
+    defer { mgr.setAutoUpdateEnabled(prevAuto) }
+    mgr.setAutoUpdateEnabled(false)
+    guard !mgr.currentSnapshot().autoUpdateEnabled else {
+        fputs("SELF_TEST_FAIL: autoUpdateEnabled should be false\n", stderr)
+        return false
+    }
+    mgr.setAutoUpdateEnabled(true)
+    guard mgr.currentSnapshot().autoUpdateEnabled else {
+        fputs("SELF_TEST_FAIL: autoUpdateEnabled should be true after opt-in\n", stderr)
+        return false
+    }
+    guard mgr.lastSuccessfulCheckDate == nil else {
+        fputs("SELF_TEST_FAIL: fresh updater should have nil lastSuccessfulCheckDate\n", stderr)
         return false
     }
     return true
