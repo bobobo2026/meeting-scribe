@@ -9,9 +9,16 @@ import type {
 } from "./types";
 import { sliceAudioBlobTo16kWavChunks } from "./wav";
 
+export class JobCancelledError extends Error {
+  constructor(message = "已取消当前转写任务") {
+    super(message);
+    this.name = "JobCancelledError";
+  }
+}
+
 export interface ProcessingProgress {
   jobId?: string;
-  status: "running" | "done" | "error";
+  status: "running" | "paused" | "done" | "error" | "cancelled";
   stage:
     | "preparing"
     | "transcribing_mic"
@@ -19,7 +26,8 @@ export interface ProcessingProgress {
     | "diarizing"
     | "analyzing"
     | "done"
-    | "error";
+    | "error"
+    | "cancelled";
   stageLabel: string;
   detail: string;
   percent: number;
@@ -46,6 +54,43 @@ export interface HealthResponse {
   localModelCached: boolean;
   resolvedModelPath: string;
   voiceprintsCount: number;
+  nativeSupport?: boolean;
+  llmConfigured?: boolean;
+  llmModel?: string;
+  llmApiBase?: string;
+  llmMaskedKey?: string;
+  diarizerModel?: string;
+  diarizerModelLabel?: string;
+  diarizerModelCached?: boolean;
+}
+
+export const DEFAULT_CLOUD_HUB_URL = "https://spacebit.cn/meeting-scribe";
+
+export interface CloudHubHealthResponse {
+  status: string;
+  service: string;
+  latestVersion?: string;
+  llmConfigured?: boolean;
+  llmModel?: string;
+  cloudAsrConfigured?: boolean;
+  cloudAsrModel?: string;
+}
+
+export async function checkCloudHubHealth(
+  cloudUrl = DEFAULT_CLOUD_HUB_URL
+): Promise<CloudHubHealthResponse | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const resp = await fetch(`${cloudUrl.replace(/\/$/, "")}/api/health`, {
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    return (await resp.json()) as CloudHubHealthResponse;
+  } catch {
+    return null;
+  }
 }
 
 export async function checkLocalEngineHealth(serverUrl: string): Promise<HealthResponse | null> {
@@ -114,11 +159,61 @@ async function pollJobUntilComplete<T>(
     if (snap.status === "done" && snap.result) {
       return snap.result;
     }
+    if (snap.status === "cancelled") {
+      throw new JobCancelledError(snap.detail || "已取消当前转写任务");
+    }
     if (snap.status === "error") {
       throw new Error(snap.error || snap.detail || "本地转写分析失败");
     }
     await new Promise((resolve) => setTimeout(resolve, 350));
   }
+}
+
+export async function pauseServerJob(serverUrl: string, jobId: string): Promise<ProcessingProgress | null> {
+  try {
+    const resp = await fetch(
+      `${serverUrl.replace(/\/$/, "")}/api/jobs/${encodeURIComponent(jobId)}/pause`,
+      { method: "POST" }
+    );
+    if (!resp.ok) return null;
+    return (await resp.json()) as ProcessingProgress;
+  } catch {
+    return null;
+  }
+}
+
+export async function resumeServerJob(serverUrl: string, jobId: string): Promise<ProcessingProgress | null> {
+  try {
+    const resp = await fetch(
+      `${serverUrl.replace(/\/$/, "")}/api/jobs/${encodeURIComponent(jobId)}/resume`,
+      { method: "POST" }
+    );
+    if (!resp.ok) return null;
+    return (await resp.json()) as ProcessingProgress;
+  } catch {
+    return null;
+  }
+}
+
+export async function cancelServerJob(serverUrl: string, jobId: string): Promise<ProcessingProgress | null> {
+  try {
+    const resp = await fetch(
+      `${serverUrl.replace(/\/$/, "")}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST" }
+    );
+    if (!resp.ok) return null;
+    return (await resp.json()) as ProcessingProgress;
+  } catch {
+    return null;
+  }
+}
+
+function hasConfiguredLlm(settings: AppSettings): boolean {
+  const base = settings.llm.apiBase.trim().toLowerCase();
+  if (!base) return false;
+  return Boolean(
+    settings.llm.apiKey.trim() || base.includes("127.0.0.1") || base.includes("localhost")
+  );
 }
 
 async function processViaLocalEngine(
@@ -132,7 +227,7 @@ async function processViaLocalEngine(
   if (input.expectedSpeakers && input.expectedSpeakers > 0) {
     form.append("expected_speakers", String(input.expectedSpeakers));
   }
-  if (input.settings.llm.apiKey.trim()) {
+  if (hasConfiguredLlm(input.settings)) {
     form.append("llm_config", JSON.stringify(input.settings.llm));
   }
   if (input.settings.engineMode === "cloud" && input.settings.cloudAsr.apiKey.trim()) {
@@ -374,7 +469,7 @@ async function processViaCloudDirect(
       const segs = await callCloudAsrOnWav(
         c.wavBlob,
         c.offsetSec,
-        "远端参会人",
+        "腾讯会议参会人",
         "remote",
         input.settings
       );
@@ -428,7 +523,7 @@ export async function reanalyzeMeetingRemote(
           title: meeting.title,
           duration: meeting.durationSec,
           segments: meeting.segments,
-          llmConfig: settings.llm.apiKey.trim() ? settings.llm : null,
+          llmConfig: hasConfiguredLlm(settings) ? settings.llm : null,
         }),
       }
     );
@@ -437,6 +532,29 @@ export async function reanalyzeMeetingRemote(
         speakerStats: MeetingRecord["speakerStats"];
         analysis: MeetingAnalysis;
       };
+    }
+  }
+
+  // Fallback to shared cloud DeepSeek analysis hub when local engine is offline or user has no API key
+  if (!hasConfiguredLlm(settings)) {
+    try {
+      const cloudResp = await fetch(`${DEFAULT_CLOUD_HUB_URL}/api/analyze`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: meeting.title,
+          duration: meeting.durationSec,
+          segments: meeting.segments,
+        }),
+      });
+      if (cloudResp.ok) {
+        return (await cloudResp.json()) as {
+          speakerStats: MeetingRecord["speakerStats"];
+          analysis: MeetingAnalysis;
+        };
+      }
+    } catch {
+      // Fall through to browser-side analyzer
     }
   }
 
@@ -481,6 +599,48 @@ export async function deleteVoiceprint(serverUrl: string, id: string): Promise<v
   });
 }
 
+export interface VoiceprintSuggestion {
+  id: string;
+  name: string;
+  samplesCount: number;
+  updatedAt: string;
+  similarity: number | null;
+  model?: string;
+  compatible?: boolean;
+  isHighMatch?: boolean;
+}
+
+export async function suggestVoiceprints(
+  serverUrl: string,
+  embedding?: number[]
+): Promise<VoiceprintSuggestion[]> {
+  try {
+    const resp = await fetch(`${serverUrl.replace(/\/$/, "")}/api/voiceprints/suggest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ embedding: embedding ?? [] }),
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as { items?: VoiceprintSuggestion[] };
+      return data.items ?? [];
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const all = await fetchVoiceprints(serverUrl);
+    return all.map((vp) => ({
+      id: vp.id,
+      name: vp.name,
+      samplesCount: vp.samplesCount,
+      updatedAt: vp.updatedAt,
+      similarity: null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function processNativeMeeting(params: {
   sessionId: string;
   title: string;
@@ -503,7 +663,7 @@ export async function processNativeMeeting(params: {
     expectedSpeakers: params.expectedSpeakers,
     myName: settings.myName || "我",
   };
-  if (settings.llm.apiKey.trim()) {
+  if (hasConfiguredLlm(settings)) {
     body.llmConfig = settings.llm;
   }
   if (settings.engineMode === "cloud" && settings.cloudAsr.apiKey.trim()) {
@@ -557,6 +717,10 @@ export interface NativeRecordingSummary {
   hasRemote: boolean;
   durationSec: number;
   sizeMb: number;
+  hasResult?: boolean;
+  segmentsCount?: number;
+  speakersCount?: number;
+  summaryPreview?: string;
 }
 
 export async function fetchNativeRecordings(serverUrl: string): Promise<NativeRecordingSummary[]> {
@@ -568,6 +732,192 @@ export async function fetchNativeRecordings(serverUrl: string): Promise<NativeRe
   } catch {
     return [];
   }
+}
+
+export async function fetchNativeRecordingResult(
+  serverUrl: string,
+  sessionId: string
+): Promise<MeetingRecord | null> {
+  try {
+    const resp = await fetch(
+      `${serverUrl.replace(/\/$/, "")}/api/native-recordings/${encodeURIComponent(sessionId)}/result`
+    );
+    if (!resp.ok) return null;
+    const raw = (await resp.json()) as Partial<MeetingRecord>;
+    if (!raw || !Array.isArray(raw.segments)) return null;
+    const nowIso = new Date().toISOString();
+    return {
+      id: raw.id || `mtg-${sessionId}`,
+      title: raw.title || sessionId,
+      createdAt: raw.createdAt || nowIso,
+      updatedAt: raw.updatedAt || nowIso,
+      durationSec: Number(raw.durationSec || 0),
+      mode: (raw.mode as CaptureMode) || "dual",
+      language: raw.language || "zh",
+      echoFilteredCount: Number(raw.echoFilteredCount || 0),
+      acousticEchoMutedSec: Number(raw.acousticEchoMutedSec || 0),
+      segments: raw.segments,
+      speakerStats: raw.speakerStats || [],
+      speakerEmbeddings: raw.speakerEmbeddings || {},
+      analysis: raw.analysis || {
+        provider: "local-heuristic",
+        summary: "",
+        keyDecisions: [],
+        actionItems: [],
+        topics: [],
+        keywords: [],
+      },
+      audioUrl: raw.audioUrl || `/api/native-recordings/${sessionId}/audio`,
+      nativeSessionId: sessionId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveNativeRecordingResult(
+  serverUrl: string,
+  sessionId: string,
+  record: MeetingRecord
+): Promise<boolean> {
+  try {
+    // Strip non-serializable Blobs before writing JSON to disk
+    const { audioBlob: _a, micBlob: _m, remoteBlob: _r, ...serializable } = record;
+    const resp = await fetch(
+      `${serverUrl.replace(/\/$/, "")}/api/native-recordings/${encodeURIComponent(sessionId)}/result`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(serializable),
+      }
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteNativeRecordingResult(
+  serverUrl: string,
+  sessionId: string
+): Promise<boolean> {
+  try {
+    const resp = await fetch(
+      `${serverUrl.replace(/\/$/, "")}/api/native-recordings/${encodeURIComponent(sessionId)}/result`,
+      { method: "DELETE" }
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+export interface LiveNativeBatchResult {
+  micCursorSec: number;
+  remoteCursorSec: number;
+  micSegments: TranscriptSegment[];
+  remoteSegments: TranscriptSegment[];
+  acousticEchoMutedSec: number;
+  availableSec: number;
+}
+
+export async function transcribeLiveNativeBatch(params: {
+  serverUrl: string;
+  sessionId: string;
+  mode: CaptureMode;
+  micCursorSec: number;
+  remoteCursorSec: number;
+  language?: string;
+  myName?: string;
+  isFinal?: boolean;
+}): Promise<LiveNativeBatchResult | null> {
+  try {
+    const resp = await fetch(`${params.serverUrl.replace(/\/$/, "")}/api/transcribe-live-native-batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: params.sessionId,
+        mode: params.mode,
+        micCursorSec: params.micCursorSec,
+        remoteCursorSec: params.remoteCursorSec,
+        language: params.language || "zh",
+        myName: params.myName || "我",
+        isFinal: Boolean(params.isFinal),
+      }),
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as LiveNativeBatchResult;
+  } catch {
+    return null;
+  }
+}
+
+export async function finalizeLiveNativeMeeting(params: {
+  sessionId: string;
+  title: string;
+  mode: CaptureMode;
+  expectedSpeakers: number | null;
+  settings: AppSettings;
+  micCursorSec: number;
+  remoteCursorSec: number;
+  micSegments: TranscriptSegment[];
+  remoteSegments: TranscriptSegment[];
+  acousticEchoMutedSec: number;
+  onProgress?: (progress: ProcessingProgress) => void;
+}): Promise<
+  Omit<MeetingRecord, "id" | "createdAt" | "updatedAt" | "mode" | "language"> & {
+    nativeSessionId: string;
+    audioUrl: string;
+    fastFinalized?: boolean;
+  }
+> {
+  const base = params.settings.localServerUrl.replace(/\/$/, "");
+  const body = {
+    sessionId: params.sessionId,
+    title: params.title,
+    mode: params.mode,
+    language: params.settings.language,
+    expectedSpeakers: params.expectedSpeakers,
+    myName: params.settings.myName || "我",
+    micCursorSec: params.micCursorSec,
+    remoteCursorSec: params.remoteCursorSec,
+    micSegments: params.micSegments,
+    remoteSegments: params.remoteSegments,
+    acousticEchoMutedSec: params.acousticEchoMutedSec,
+    llmConfig: hasConfiguredLlm(params.settings) ? params.settings.llm : null,
+    asrConfig:
+      params.settings.engineMode === "cloud" && params.settings.cloudAsr.apiKey
+        ? { ...params.settings.cloudAsr, mode: "cloud" }
+        : null,
+  };
+
+  const startResp = await fetch(`${base}/api/meetings/finalize-live-native/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (startResp.ok) {
+    const { jobId } = (await startResp.json()) as { jobId: string };
+    return pollJobUntilComplete<
+      Omit<MeetingRecord, "id" | "createdAt" | "updatedAt" | "mode" | "language"> & {
+        nativeSessionId: string;
+        audioUrl: string;
+        fastFinalized?: boolean;
+      }
+    >(base, jobId, params.onProgress);
+  }
+  if (startResp.status === 404) {
+    return processNativeMeeting({
+      sessionId: params.sessionId,
+      title: params.title,
+      mode: params.mode,
+      expectedSpeakers: params.expectedSpeakers,
+      settings: params.settings,
+      onProgress: params.onProgress,
+    });
+  }
+  const errText = await startResp.text();
+  throw new Error(`极速收尾处理失败 (${startResp.status}): ${errText}`);
 }
 
 export async function transcribeLiveNativeSlice(params: {
@@ -595,5 +945,64 @@ export async function transcribeLiveNativeSlice(params: {
     return data.segments ?? [];
   } catch {
     return [];
+  }
+}
+
+export interface RediarizeNativeResult {
+  segments: TranscriptSegment[];
+  speakerStats: MeetingRecord["speakerStats"];
+  speakerEmbeddings: Record<string, number[]>;
+  diarizerModel?: string;
+  diarizerModelLabel?: string;
+}
+
+export async function rediarizeNativeMeeting(params: {
+  serverUrl: string;
+  sessionId: string;
+  mode: CaptureMode;
+  expectedSpeakers: number | null;
+  myName: string;
+  segments: TranscriptSegment[];
+}): Promise<RediarizeNativeResult> {
+  const resp = await fetch(`${params.serverUrl.replace(/\/$/, "")}/api/meetings/rediarize-native`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: params.sessionId,
+      mode: params.mode,
+      expectedSpeakers: params.expectedSpeakers,
+      myName: params.myName || "我",
+      segments: params.segments,
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`重新声纹分人失败 (${resp.status}): ${await resp.text()}`);
+  }
+  return (await resp.json()) as RediarizeNativeResult;
+}
+
+export async function extractSpeakerEmbeddingFromNative(params: {
+  serverUrl: string;
+  sessionId: string;
+  speaker: string;
+  segments: TranscriptSegment[];
+}): Promise<number[] | null> {
+  try {
+    const resp = await fetch(
+      `${params.serverUrl.replace(/\/$/, "")}/api/native-recordings/${encodeURIComponent(params.sessionId)}/extract-speaker-embedding`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          speaker: params.speaker,
+          segments: params.segments,
+        }),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { embedding?: number[] | null };
+    return Array.isArray(data.embedding) && data.embedding.length > 0 ? data.embedding : null;
+  } catch {
+    return null;
   }
 }

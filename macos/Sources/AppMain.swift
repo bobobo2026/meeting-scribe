@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private let recorder = NativeDualRecorder()
     private let tmMonitor = TencentMeetingMonitor()
     private let backend = BackendManager()
+    private let updater = UpdateManager()
+    private let localWeb = LocalWebServer()
 
     private var mainWindow: NSWindow?
     private var webView: WKWebView?
@@ -18,26 +20,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var stopMenuItem: NSMenuItem?
     private var autoRecordMenuItem: NSMenuItem?
     private var progressMenuItem: NSMenuItem?
+    private var updateMenuItem: NSMenuItem?
+    private var versionMenuItem: NSMenuItem?
 
     private var processingPercent: Int? = nil
     private var processingLabel: String = ""
     private var stateBroadcastTimer: Timer?
+    private var sigtermSource: DispatchSourceSignal?
+    private var didFallbackToLocalWeb = false
+
+    private var studioRemoteURL: URL? {
+        if let envUrl = ProcessInfo.processInfo.environment["MEETING_SCRIBE_STUDIO_URL"],
+           !envUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let u = URL(string: envUrl.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return u
+        }
+        if let plistUrl = Bundle.main.infoDictionary?["MSStudioURL"] as? String,
+           !plistUrl.isEmpty,
+           !plistUrl.hasPrefix("__"),
+           let u = URL(string: plistUrl) {
+            return u
+        }
+        return URL(string: "https://spacebit.cn/meeting-scribe/app/studio.html")
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
+        setupSigtermHandler()
         setupApplicationMenu()
         setupStatusBar()
         setupMainWindow()
         setupMonitors()
+        setupUpdater()
 
-        backend.ensureRunning(
-            onReady: { [weak self] in
+        backend.onEngineStateChange = { [weak self] snap in
+            self?.pushLocalEngineState(snap)
+        }
+        // Start local HTTP static server (127.0.0.1:8766) in ~2ms so WKWebView has zero HTTPS->HTTP mixed-content
+        // blocking when talking to local Whisper (127.0.0.1:8765), while syncing latest cloud UI assets.
+        localWeb.start(preferredPort: 8766)
+        if let remoteUrl = studioRemoteURL {
+            localWeb.syncFromCloud(studioRemoteURL: remoteUrl, timeout: 1.5) { [weak self] in
                 self?.loadStudioPage()
-            },
-            onError: { [weak self] msg in
-                self?.showErrorPlaceholder(message: msg)
             }
-        )
+        } else {
+            loadStudioPage()
+        }
+        // Silently wake local engine in background only if already installed on this Mac.
+        backend.startSilentlyIfInstalled()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.updater.checkForUpdates(userInitiated: false)
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        updater.checkIfStale(minIntervalSeconds: 4 * 3600)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -46,12 +84,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        stateBroadcastTimer?.invalidate()
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        stopStateBroadcastTimer()
         tmMonitor.stop()
         if recorder.currentSnapshot().isRecording {
             _ = recorder.stop()
         }
-        backend.shutdownIfOwned()
+        webView?.stopLoading()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nativeBridge")
+        localWeb.stop()
+        backend.shutdownEngineCleanly()
+    }
+
+    private func setupSigtermHandler() {
+        signal(SIGTERM, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        src.setEventHandler {
+            NSApplication.shared.terminate(nil)
+        }
+        src.resume()
+        self.sigtermSource = src
     }
 
     private func setupApplicationMenu() {
@@ -60,7 +113,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(NSMenuItem(title: "打开工作台窗口", action: #selector(menuOpenWindow), keyEquivalent: "0"))
+        let openAppItem = NSMenuItem(title: "打开工作台窗口", action: #selector(menuOpenWindow), keyEquivalent: "0")
+        openAppItem.target = self
+        appMenu.addItem(openAppItem)
+        let checkAppItem = NSMenuItem(title: "检查更新…", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        checkAppItem.target = self
+        appMenu.addItem(checkAppItem)
+        let verAppItem = NSMenuItem(title: "当前版本 v\(updater.currentVersion)", action: nil, keyEquivalent: "")
+        verAppItem.isEnabled = false
+        appMenu.addItem(verAppItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "退出腾讯会议纪要助手", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
@@ -81,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         mainMenu.addItem(winMenuItem)
         let winMenu = NSMenu(title: "窗口")
         winMenu.addItem(NSMenuItem(title: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
-        winMenu.addItem(NSMenuItem(title: "关闭窗口（保持后台）", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        winMenu.addItem(NSMenuItem(title: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
         winMenuItem.submenu = winMenu
 
         NSApplication.shared.mainMenu = mainMenu
@@ -138,6 +199,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         openItem.target = self
         menu.addItem(openItem)
 
+        let hideItem = NSMenuItem(title: "🙈 隐藏主窗口（保留菜单栏）", action: #selector(menuHideWindow), keyEquivalent: "")
+        hideItem.target = self
+        menu.addItem(hideItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let updItem = NSMenuItem(title: "🔄 检查更新…", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        updItem.target = self
+        menu.addItem(updItem)
+        self.updateMenuItem = updItem
+
+        let verItem = NSMenuItem(title: "当前版本 v\(updater.currentVersion)", action: nil, keyEquivalent: "")
+        verItem.isEnabled = false
+        menu.addItem(verItem)
+        self.versionMenuItem = verItem
+
+        menu.addItem(NSMenuItem.separator())
+
         menu.addItem(NSMenuItem(title: "退出腾讯会议纪要助手", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
         item.menu = menu
@@ -186,12 +265,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let html = """
         <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
         body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
-        background:#070b14;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;gap:12px;}
+        background:#070b14;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;gap:14px;padding:32px;box-sizing:border-box;}
         .dot{width:14px;height:14px;border-radius:50%;background:#10b981;box-shadow:0 0 18px #10b981;}
-        p{color:#94a3b8;font-size:13px;margin:0;}
-        </style></head><body><div class="dot"></div><h2>腾讯会议纪要助手</h2><p>正在唤醒本地 MLX Whisper 转写分析引擎，请稍候...</p></body></html>
+        h2{margin:0;font-size:20px;font-weight:700;}
+        .ver{color:#64748b;font-size:12px;margin-top:-8px;}
+        .bar-wrap{width:340px;max-width:85vw;height:8px;background:#111827;border:1px solid #1f2937;border-radius:999px;overflow:hidden;}
+        .bar-fill{height:100%;width:12%;background:linear-gradient(90deg,#10b981,#38bdf8);border-radius:999px;transition:width 0.35s ease;}
+        #setupMsg{color:#94a3b8;font-size:13px;margin:0;text-align:center;max-width:460px;line-height:1.6;}
+        #setupPct{color:#34d399;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;}
+        </style></head><body>
+        <div class="dot"></div>
+        <h2>腾讯会议纪要助手</h2>
+        <div class="ver">v\(updater.currentVersion) · 本地纯音频双轨转写</div>
+        <div class="bar-wrap"><div id="setupFill" class="bar-fill"></div></div>
+        <div id="setupPct">启动中...</div>
+        <p id="setupMsg">正在唤醒本地 MLX Whisper 转写分析引擎，请稍候...</p>
+        </body></html>
         """
         webView?.loadHTMLString(html, baseURL: nil)
+    }
+
+    private func updateLoadingPlaceholder(percent: Int, message: String) {
+        guard !isWebLoaded else { return }
+        let safePct = max(5, min(98, percent))
+        let msgLit = jsonLiteral(message) ?? "\"正在初始化...\""
+        let js = """
+        (function(){
+          var f=document.getElementById('setupFill');
+          var m=document.getElementById('setupMsg');
+          var p=document.getElementById('setupPct');
+          if(f) f.style.width='\(safePct)%';
+          if(m) m.textContent=\(msgLit);
+          if(p) p.textContent='\(safePct)%';
+        })();
+        """
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func showErrorPlaceholder(message: String) {
@@ -210,8 +318,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func loadStudioPage() {
-        guard let url = URL(string: "http://127.0.0.1:8765/app/studio.html") else { return }
-        webView?.load(URLRequest(url: url))
+        didFallbackToLocalWeb = false
+        if let localStudio = localWeb.studioURL {
+            var req = URLRequest(url: localStudio)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            webView?.load(req)
+            return
+        }
+        loadOfflineFallbackStudio()
+    }
+
+    private func loadOfflineFallbackStudio() {
+        guard !didFallbackToLocalWeb else { return }
+        didFallbackToLocalWeb = true
+        if backend.currentEngineSnapshot().engineRunning,
+           let localUrl = URL(string: "http://127.0.0.1:8765/app/studio.html") {
+            webView?.load(URLRequest(url: localUrl))
+            return
+        }
+        if let webDir = Bundle.main.resourceURL?.appendingPathComponent("web", isDirectory: true) {
+            let studioFile = webDir.appendingPathComponent("studio.html")
+            if FileManager.default.fileExists(atPath: studioFile.path) {
+                webView?.loadFileURL(studioFile, allowingReadAccessTo: webDir)
+                return
+            }
+        }
+        if let localUrl = URL(string: "http://127.0.0.1:8765/app/studio.html") {
+            webView?.load(URLRequest(url: localUrl))
+        }
     }
 
     private func showMainWindow() {
@@ -220,15 +354,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
-        return false
+        if recorder.currentSnapshot().isRecording || processingPercent != nil {
+            sender.orderOut(nil)
+            return false
+        }
+        DispatchQueue.main.async {
+            NSApplication.shared.terminate(nil)
+        }
+        return true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView.url?.host == "127.0.0.1" {
+        let host = webView.url?.host ?? ""
+        let path = webView.url?.path ?? ""
+        if host == "127.0.0.1" || host == "spacebit.cn" || path.hasSuffix("/studio.html") {
             isWebLoaded = true
             pushTencentMeetingStatus()
+            pushUpdateStatus()
+            pushLocalEngineState(backend.currentEngineSnapshot())
             updateMenuBarUI()
+            if recorder.currentSnapshot().isRecording {
+                pushRecorderState()
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        if nsErr.code == NSURLErrorCancelled { return }
+        loadOfflineFallbackStudio()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        if nsErr.code == NSURLErrorCancelled { return }
+        if !isWebLoaded {
+            loadOfflineFallbackStudio()
         }
     }
 
@@ -276,14 +437,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             }
         }
         tmMonitor.start()
+        updateMenuBarUI()
+    }
 
-        stateBroadcastTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+    private func setupUpdater() {
+        updater.isBusyRecordingProvider = { [weak self] in
+            self?.recorder.currentSnapshot().isRecording ?? false
+        }
+        updater.onStateChange = { [weak self] _ in
             guard let self else { return }
             self.updateMenuBarUI()
-            if self.recorder.currentSnapshot().isRecording {
-                self.pushRecorderState()
-            }
+            self.pushUpdateStatus()
         }
+        updater.onWillTerminateForUpdate = {
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
+    private func startStateBroadcastTimer() {
+        stateBroadcastTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let snap = self.recorder.currentSnapshot()
+            if !snap.isRecording {
+                self.stopStateBroadcastTimer()
+                self.updateMenuBarUI()
+                return
+            }
+            self.updateMenuBarUI()
+            self.pushRecorderState()
+        }
+        timer.tolerance = 0.05
+        stateBroadcastTimer = timer
+    }
+
+    private func stopStateBroadcastTimer() {
+        stateBroadcastTimer?.invalidate()
+        stateBroadcastTimer = nil
     }
 
     private static func defaultMeetingTitle() -> String {
@@ -292,7 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let d = comp.day ?? 1
         let h = String(format: "%02d", comp.hour ?? 0)
         let min = String(format: "%02d", comp.minute ?? 0)
-        return "腾讯会议纪要_\(m)月\(d)日_\(h)\(min)"
+        return "\(m)月\(d)日 \(h):\(min) 会议"
     }
 
     private static func formatMmSs(_ seconds: Double) -> String {
@@ -303,16 +493,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private func updateMenuBarUI() {
         let snap = recorder.currentSnapshot()
         let tmState = tmMonitor.currentState()
+        let updSnap = updater.currentSnapshot()
 
         if snap.isRecording {
             let t = Self.formatMmSs(snap.elapsedSec)
             statusItem?.button?.title = snap.isPaused ? "⏸ \(t)" : "🔴 \(t)"
+        } else if updSnap.phase == .downloading {
+            statusItem?.button?.title = "⬇️ \(updSnap.downloadProgress)%"
+        } else if updSnap.phase == .verifying || updSnap.phase == .installing {
+            statusItem?.button?.title = "⬇️ 升级中"
         } else if let pct = processingPercent {
             statusItem?.button?.title = "⏳ \(pct)%"
         } else if tmState == .inMeeting {
             statusItem?.button?.title = "🎙️ 会议中"
         } else {
             statusItem?.button?.title = "🎙️ 纪要"
+        }
+
+        switch updSnap.phase {
+        case .available:
+            updateMenuItem?.title = "⬆️ 发现新版本 v\(updSnap.latestVersion ?? "")（立即更新）"
+        case .checking:
+            updateMenuItem?.title = "🔄 正在检查更新..."
+        case .downloading:
+            updateMenuItem?.title = "⬇️ 正在下载更新 (\(updSnap.downloadProgress)%)..."
+        case .verifying, .installing:
+            updateMenuItem?.title = "⚙️ 正在校验并安装更新..."
+        default:
+            updateMenuItem?.title = "🔄 检查更新…"
         }
 
         if let pct = processingPercent {
@@ -340,6 +548,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     @objc private func menuOpenWindow() {
         showMainWindow()
+    }
+
+    @objc private func menuHideWindow() {
+        mainWindow?.orderOut(nil)
+    }
+
+    @objc private func menuCheckForUpdates() {
+        let cur = updater.currentSnapshot()
+        if cur.phase == .available {
+            presentUpdateConfirmationAlert(snap: cur)
+            return
+        }
+        showMainWindow()
+        updater.checkForUpdates(userInitiated: true) { [weak self] snap in
+            guard let self else { return }
+            if snap.phase == .available {
+                self.presentUpdateConfirmationAlert(snap: snap)
+            } else if snap.phase == .upToDate || snap.phase == .error {
+                let alert = NSAlert()
+                alert.alertStyle = snap.phase == .error ? .warning : .informational
+                alert.messageText = snap.phase == .error ? "检查更新失败" : "已是最新版本"
+                alert.informativeText = snap.message
+                alert.addButton(withTitle: "知道了")
+                alert.runModal()
+            }
+        }
+    }
+
+    private func presentUpdateConfirmationAlert(snap: UpdateSnapshot) {
+        showMainWindow()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "发现新版本 v\(snap.latestVersion ?? "")"
+        let notesText = (snap.notes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? "\n\n更新内容：\n\(snap.notes!)"
+            : ""
+        alert.informativeText = "当前版本为 v\(snap.currentVersion)。点击「立即更新」将在后台下载校验并自动重启（已有录音、声纹与配置均会保留）。\(notesText)"
+        alert.addButton(withTitle: "立即更新并重启")
+        alert.addButton(withTitle: "稍后再说")
+        if alert.runModal() == .alertFirstButtonReturn {
+            updater.startInstallAvailableUpdate(completion: nil)
+        }
     }
 
     @objc private func menuStartRecording() {
@@ -379,6 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 guard let self else { return }
                 switch result {
                 case .success(let sid):
+                    self.startStateBroadcastTimer()
                     self.updateMenuBarUI()
                     self.pushRecorderState()
                     if completion == nil {
@@ -391,6 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                     }
                     completion?(.success(sid))
                 case .failure(let err):
+                    self.stopStateBroadcastTimer()
                     self.updateMenuBarUI()
                     if completion == nil {
                         self.pushEvent([
@@ -406,6 +658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func stopRecordingExternal() {
+        stopStateBroadcastTimer()
         guard let info = recorder.stop() else { return }
         updateMenuBarUI()
         pushRecorderState()
@@ -442,6 +695,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 "elapsedSec": snap.elapsedSec,
                 "tencentMeetingState": tmMonitor.currentState().rawValue,
                 "autoRecord": tmMonitor.autoRecordEnabled,
+                "appVersion": updater.currentVersion,
+                "appBuild": updater.currentBuild,
+                "updateState": updater.currentSnapshot().toDictionary(),
+                "localEngineState": backend.currentEngineSnapshot().toDictionary(),
             ])
 
         case "startRecording":
@@ -469,6 +726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             replyBridge(id: reqId, ok: true, data: ["paused": false])
 
         case "stopRecording":
+            stopStateBroadcastTimer()
             guard let info = recorder.stop() else {
                 replyBridge(id: reqId, ok: false, data: nil, errorMsg: "当前未在录音")
                 return
@@ -508,6 +766,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             }
             updateMenuBarUI()
             replyBridge(id: reqId, ok: true, data: ["ok": true])
+
+        case "checkForUpdates":
+            updater.checkForUpdates(userInitiated: true) { [weak self] snap in
+                self?.replyBridge(id: reqId, ok: true, data: snap.toDictionary())
+            }
+
+        case "installUpdate":
+            updater.startInstallAvailableUpdate { [weak self] result in
+                switch result {
+                case .success:
+                    self?.replyBridge(id: reqId, ok: true, data: ["started": true])
+                case .failure(let err):
+                    self?.replyBridge(id: reqId, ok: false, data: nil, errorMsg: err.localizedDescription)
+                }
+            }
+
+        case "setUpdateFeedUrl":
+            let feedUrl = payload["feedUrl"] as? String
+            updater.setCustomFeedURL(feedUrl)
+            replyBridge(id: reqId, ok: true, data: updater.currentSnapshot().toDictionary())
+
+        case "installLocalEngine":
+            let includeModel = (payload["includeModelDownload"] as? Bool) ?? true
+            backend.ensureRunning(
+                includeModelDownload: includeModel,
+                onReady: { },
+                onError: { _ in }
+            )
+            replyBridge(id: reqId, ok: true, data: backend.currentEngineSnapshot().toDictionary())
 
         default:
             replyBridge(id: reqId, ok: false, data: nil, errorMsg: "未知的原生操作: \(action)")
@@ -581,6 +868,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             "state": tmMonitor.currentState().rawValue,
             "autoRecord": tmMonitor.autoRecordEnabled,
         ])
+    }
+
+    private func pushUpdateStatus() {
+        var payload = updater.currentSnapshot().toDictionary()
+        payload["type"] = "update_status"
+        pushEvent(payload)
+    }
+
+    private func pushLocalEngineState(_ snap: LocalEngineSnapshot) {
+        var payload = snap.toDictionary()
+        payload["type"] = "local_engine_state"
+        pushEvent(payload)
     }
 
     private func replyBridge(id: String, ok: Bool, data: Any?, errorMsg: String? = nil) {

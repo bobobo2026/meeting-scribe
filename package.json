@@ -1,10 +1,10 @@
 {
   "name": "meeting-scribe",
-  "version": "0.1.0",
+  "version": "0.4.8",
   "private": true,
-  "description": "Universal local-first AI meeting recorder, dual-track transcriber (Apple Silicon MLX Whisper), speaker diarizer & voiceprint notes assistant for Tencent Meeting, Feishu, DingTalk, Zoom, Google Meet, Microsoft Teams, and offline meetings.",
+  "description": "Universal local-first AI meeting recorder, dual-track transcriber (Apple Silicon MLX Whisper + Windows/Linux Faster-Whisper), 192-dim CAM++ speaker diarization & voiceprint notes assistant (macOS CoreAudio + Windows WASAPI + Chrome MV3).",
   "license": "MIT",
-  "homepage": "https://github.com/bobobo2026/meeting-scribe",
+  "homepage": "https://spacebit.cn/meeting-scribe/",
   "repository": {
     "type": "git",
     "url": "https://github.com/bobobo2026/meeting-scribe.git"
@@ -13,10 +13,14 @@
     "meeting-notes",
     "meeting-transcription",
     "speaker-diarization",
-    "mlx-whisper",
-    "apple-silicon",
-    "chrome-extension",
     "voiceprint",
+    "mlx-whisper",
+    "faster-whisper",
+    "apple-silicon",
+    "macos-app",
+    "windows-app",
+    "wasapi",
+    "chrome-extension",
     "local-first"
   ],
   "type": "module",

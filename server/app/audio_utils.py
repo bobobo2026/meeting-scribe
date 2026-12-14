@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import wave
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -15,14 +17,27 @@ import numpy as np
 SAMPLE_RATE = 16000
 
 
-def _ensure_ffmpeg() -> str:
+def _find_ffmpeg() -> str | None:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         return ffmpeg
     for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
-    raise RuntimeError("未找到 ffmpeg，请先通过 brew install ffmpeg 安装。")
+    return None
+
+
+def _find_afconvert() -> str | None:
+    if os.path.isfile("/usr/bin/afconvert") and os.access("/usr/bin/afconvert", os.X_OK):
+        return "/usr/bin/afconvert"
+    return shutil.which("afconvert")
+
+
+def _ensure_ffmpeg() -> str:
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        return ffmpeg
+    raise RuntimeError("未找到 ffmpeg（且当前音频格式不支持 macOS 内置转换器），请转为 m4a/mp3/wav 或安装 ffmpeg。")
 
 
 def _run_ffmpeg(args: list[str]) -> None:
@@ -37,58 +52,167 @@ def _run_ffmpeg(args: list[str]) -> None:
         raise RuntimeError(f"ffmpeg 处理音频失败: {proc.stderr.strip() or proc.stdout.strip()}")
 
 
-def convert_to_wav16k_mono(input_path: str | Path, output_path: str | Path) -> Path:
-    """Convert any browser/recorded audio container to 16kHz 16-bit mono WAV."""
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    _run_ffmpeg(
-        [
-            "-y",
-            "-i",
-            str(input_path),
-            "-ac",
-            "1",
-            "-ar",
-            str(SAMPLE_RATE),
-            "-vn",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "wav",
-            str(out),
-        ]
-    )
-    return out
-
-
-def probe_audio_channels(input_path: str | Path) -> int:
-    """Return number of audio channels via ffprobe, fallback to 1."""
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return 1
+def _run_afconvert(input_path: str | Path, output_path: Path, channels: int) -> None:
+    afconvert = _find_afconvert()
+    if not afconvert:
+        raise RuntimeError("未找到 ffmpeg 或 macOS 内置 afconvert 音频转换工具。")
     proc = subprocess.run(
         [
-            ffprobe,
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=channels",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
+            afconvert,
+            "-f",
+            "WAVE",
+            "-d",
+            f"LEI16@{SAMPLE_RATE}",
+            "-c",
+            str(channels),
             str(input_path),
+            str(output_path),
         ],
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode != 0:
-        return 1
+        err = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(
+            f"macOS 内置音频转换器不支持该文件格式（如 .webm 需安装 ffmpeg）：{err}"
+        )
+
+
+def _decode_with_pyav(input_path: str | Path, channels: int = 1) -> tuple[np.ndarray, int]:
+    """Cross-platform decode fallback using PyAV (bundled with faster-whisper on Windows)."""
+    import av  # type: ignore[import-not-found]
+
+    layout = "mono" if channels == 1 else "stereo"
+    resampler = av.audio.resampler.AudioResampler(format="flt", layout=layout, rate=SAMPLE_RATE)
+    chunks: list[np.ndarray] = []
+    with av.open(str(input_path)) as container:
+        audio_streams = [s for s in container.streams if s.type == "audio"]
+        if not audio_streams:
+            raise RuntimeError("文件中未包含音频轨道。")
+        stream = audio_streams[0]
+        for frame in container.decode(stream):
+            for resampled in resampler.resample(frame):
+                arr = resampled.to_ndarray()
+                if arr.ndim == 2:
+                    if channels == 1:
+                        chunks.append(arr.mean(axis=0).astype(np.float32))
+                    else:
+                        chunks.append(arr.T.astype(np.float32))
+                else:
+                    chunks.append(arr.astype(np.float32))
+        for resampled in resampler.resample(None):
+            arr = resampled.to_ndarray()
+            if arr.ndim == 2:
+                chunks.append(arr.mean(axis=0).astype(np.float32) if channels == 1 else arr.T.astype(np.float32))
+            else:
+                chunks.append(arr.astype(np.float32))
+
+    if not chunks:
+        empty = np.zeros((0, channels), dtype=np.float32) if channels > 1 else np.zeros(0, dtype=np.float32)
+        return empty, SAMPLE_RATE
+    return np.concatenate(chunks, axis=0), SAMPLE_RATE
+
+
+def convert_to_wav16k_mono(input_path: str | Path, output_path: str | Path) -> Path:
+    """Convert any audio container to 16kHz 16-bit mono WAV (fast WAV copy, ffmpeg, macOS afconvert, or PyAV)."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Fast-path: already 16kHz 16-bit mono PCM WAV
     try:
-        return max(1, int(proc.stdout.strip().splitlines()[0]))
-    except (ValueError, IndexError):
-        return 1
+        with wave.open(str(input_path), "rb") as wf:
+            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == SAMPLE_RATE:
+                if Path(input_path).resolve() != out.resolve():
+                    shutil.copy2(input_path, out)
+                return out
+    except Exception:
+        pass
+    if _find_ffmpeg():
+        _run_ffmpeg(
+            [
+                "-y",
+                "-i",
+                str(input_path),
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-vn",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(out),
+            ]
+        )
+        return out
+    if _find_afconvert():
+        try:
+            _run_afconvert(input_path, out, channels=1)
+            return out
+        except Exception:
+            try:
+                samples, sr = _decode_with_pyav(input_path, channels=1)
+                write_wav_float32(out, samples, sr=sr)
+                return out
+            except Exception:
+                raise
+    try:
+        samples, sr = _decode_with_pyav(input_path, channels=1)
+        write_wav_float32(out, samples, sr=sr)
+        return out
+    except Exception as exc:
+        raise RuntimeError(f"无法转换音频格式（请转为 WAV/MP3/M4A 或安装 ffmpeg）：{exc}") from exc
+
+
+def probe_audio_channels(input_path: str | Path) -> int:
+    """Return number of audio channels via ffprobe, WAV header, or macOS afinfo; fallback to 1."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=channels",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(input_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            try:
+                return max(1, int(proc.stdout.strip().splitlines()[0]))
+            except (ValueError, IndexError):
+                pass
+    try:
+        with wave.open(str(input_path), "rb") as wf:
+            return max(1, int(wf.getnchannels()))
+    except Exception:
+        pass
+    afinfo = "/usr/bin/afinfo" if os.path.isfile("/usr/bin/afinfo") else shutil.which("afinfo")
+    if afinfo:
+        proc = subprocess.run([afinfo, str(input_path)], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            m = re.search(r"(\d+)\s+ch\b", proc.stdout)
+            if m:
+                return max(1, int(m.group(1)))
+    try:
+        import av  # type: ignore[import-not-found]
+
+        with av.open(str(input_path)) as container:
+            audio_streams = [s for s in container.streams if s.type == "audio"]
+            if audio_streams and audio_streams[0].channels:
+                return max(1, int(audio_streams[0].channels))
+    except Exception:
+        pass
+    return 1
 
 
 def split_stereo_to_mono_wavs(
@@ -99,29 +223,63 @@ def split_stereo_to_mono_wavs(
     right_path = Path(right_out)
     left_path.parent.mkdir(parents=True, exist_ok=True)
     right_path.parent.mkdir(parents=True, exist_ok=True)
-    _run_ffmpeg(
-        [
-            "-y",
-            "-i",
-            str(input_path),
-            "-filter_complex",
-            "channelsplit=channel_layout=stereo[FL][FR]",
-            "-map",
-            "[FL]",
-            "-ar",
-            str(SAMPLE_RATE),
-            "-c:a",
-            "pcm_s16le",
-            str(left_path),
-            "-map",
-            "[FR]",
-            "-ar",
-            str(SAMPLE_RATE),
-            "-c:a",
-            "pcm_s16le",
-            str(right_path),
-        ]
-    )
+    if _find_ffmpeg():
+        _run_ffmpeg(
+            [
+                "-y",
+                "-i",
+                str(input_path),
+                "-filter_complex",
+                "channelsplit=channel_layout=stereo[FL][FR]",
+                "-map",
+                "[FL]",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-c:a",
+                "pcm_s16le",
+                str(left_path),
+                "-map",
+                "[FR]",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-c:a",
+                "pcm_s16le",
+                str(right_path),
+            ]
+        )
+        return left_path, right_path
+
+    # Pure macOS fallback using built-in afconvert + numpy channel slicing, or cross-platform PyAV
+    if _find_afconvert():
+        with tempfile.TemporaryDirectory(prefix="ms_afsplit_") as tmpdir:
+            stereo_wav = Path(tmpdir) / "stereo.wav"
+            _run_afconvert(input_path, stereo_wav, channels=2)
+            with wave.open(str(stereo_wav), "rb") as wf:
+                n_ch = wf.getnchannels()
+                raw = wf.readframes(wf.getnframes())
+            arr = np.frombuffer(raw, dtype=np.int16)
+            if n_ch >= 2 and arr.size >= 2:
+                frames = arr.reshape(-1, n_ch)
+                left_pcm = frames[:, 0].astype(np.float32) / 32768.0
+                right_pcm = frames[:, 1].astype(np.float32) / 32768.0
+            else:
+                mono = arr.astype(np.float32) / 32768.0
+                left_pcm = mono
+                right_pcm = mono
+            write_wav_float32(left_path, left_pcm, sr=SAMPLE_RATE)
+            write_wav_float32(right_path, right_pcm, sr=SAMPLE_RATE)
+        return left_path, right_path
+
+    stereo_arr, sr = _decode_with_pyav(input_path, channels=2)
+    if stereo_arr.ndim == 2 and stereo_arr.shape[1] >= 2:
+        left_pcm = stereo_arr[:, 0]
+        right_pcm = stereo_arr[:, 1]
+    else:
+        flat = stereo_arr.reshape(-1)
+        left_pcm = flat
+        right_pcm = flat
+    write_wav_float32(left_path, left_pcm, sr=sr)
+    write_wav_float32(right_path, right_pcm, sr=sr)
     return left_path, right_path
 
 
@@ -303,6 +461,121 @@ def _overlap_ratio(a_start: float, a_end: float, b_start: float, b_end: float) -
     return inter / a_dur
 
 
+def suppress_acoustic_echo_bleed(
+    mic_samples: np.ndarray,
+    remote_samples: np.ndarray,
+    sr: int = SAMPLE_RATE,
+) -> tuple[np.ndarray, float]:
+    """
+    Adaptive pre-ASR acoustic echo gate for loudspeaker meetings (no headphones).
+    Estimates room speaker-to-mic lag & coupling ratio automatically.
+    - When user wears headphones (envelope correlation < 0.35), returns mic_samples untouched.
+    - When Mac speakers bleed into mic, smoothly attenuates frames fully explained by speaker echo
+      while preserving genuine user speech & loud double-talk.
+    Returns (cleaned_mic_samples, muted_echo_seconds).
+    """
+    n = min(mic_samples.size, remote_samples.size)
+    if n < sr:
+        return mic_samples, 0.0
+
+    frame_len = max(1, int(sr * 0.05))  # 50ms
+    nf = n // frame_len
+    if nf < 20:
+        return mic_samples, 0.0
+
+    m_env = np.sqrt(np.mean(mic_samples[: nf * frame_len].reshape(nf, frame_len) ** 2, axis=1))
+    r_env = np.sqrt(np.mean(remote_samples[: nf * frame_len].reshape(nf, frame_len) ** 2, axis=1))
+
+    # Find acoustic lag in [-100ms .. +400ms]
+    best_corr = -1.0
+    best_lag = 0
+    for lag in range(-2, 9):
+        if lag >= 0:
+            a, b = r_env[: nf - lag], m_env[lag:]
+        else:
+            a, b = r_env[-lag:], m_env[: nf + lag]
+        mask = a > 0.015
+        if int(np.sum(mask)) > 15:
+            a_sub, b_sub = a[mask], b[mask]
+            if float(np.std(a_sub)) > 1e-6 and float(np.std(b_sub)) > 1e-6:
+                c = float(np.corrcoef(a_sub, b_sub)[0, 1])
+                if c > best_corr:
+                    best_corr, best_lag = c, lag
+
+    # Headphone / isolated mic auto-bypass
+    if best_corr < 0.35:
+        return mic_samples, 0.0
+
+    r_aligned = np.zeros_like(r_env)
+    if best_lag >= 0:
+        r_aligned[best_lag:] = r_env[: nf - best_lag]
+    else:
+        r_aligned[: nf + best_lag] = r_env[-best_lag:]
+
+    # Dilate +/- 100ms to cover room reverb tail
+    r_dilated = np.maximum.reduce([np.roll(r_aligned, k) for k in (-2, -1, 0, 1, 2)])
+    r_dilated[:2] = r_aligned[:2]
+    r_dilated[-2:] = r_aligned[-2:]
+
+    rem_strong = r_aligned > 0.020
+    if int(np.sum(rem_strong)) < 15:
+        return mic_samples, 0.0
+
+    k_echo = float(
+        np.percentile(m_env[rem_strong] / np.maximum(1e-5, r_aligned[rem_strong]), 50)
+    )
+    k_echo = min(1.0, max(0.06, k_echo))
+
+    expected_echo = r_dilated * k_echo
+    is_echo = (r_dilated > 0.012) & (m_env <= expected_echo * 1.65)
+
+    # Close isolated 1-frame gaps inside echo spans to prevent choppy fragments
+    if nf >= 3:
+        is_echo[1:-1] = is_echo[1:-1] | (is_echo[:-2] & is_echo[2:])
+
+    muted_sec = float(np.sum(is_echo & (m_env > 0.008))) * 0.05
+    if muted_sec < 0.3:
+        return mic_samples, 0.0
+
+    # Build smooth per-sample gain envelope (25ms fade)
+    frame_gain = np.where(is_echo, 0.0, 1.0).astype(np.float32)
+    sample_gain = np.repeat(frame_gain, frame_len)
+    ramp = max(1, int(sr * 0.025))
+    kernel = np.ones(ramp, dtype=np.float32) / float(ramp)
+    sample_gain = np.convolve(sample_gain, kernel, mode="same")
+
+    cleaned = mic_samples.copy()
+    cleaned[: nf * frame_len] *= sample_gain
+    return cleaned, round(muted_sec, 1)
+
+
+def _local_envelope_corr(
+    mic_samples: np.ndarray,
+    remote_samples: np.ndarray,
+    start: float,
+    end: float,
+    sr: int = SAMPLE_RATE,
+) -> float:
+    """Compute max 50ms envelope correlation between mic and remote in [start, end] over lags 0..250ms."""
+    s_idx = max(0, int(start * sr))
+    e_idx = min(min(mic_samples.size, remote_samples.size), int(end * sr))
+    fl = max(1, int(sr * 0.05))
+    nf = (e_idx - s_idx) // fl
+    if nf < 8:
+        return 0.0
+    m_env = np.sqrt(np.mean(mic_samples[s_idx : s_idx + nf * fl].reshape(nf, fl) ** 2, axis=1))
+    r_env = np.sqrt(np.mean(remote_samples[s_idx : s_idx + nf * fl].reshape(nf, fl) ** 2, axis=1))
+    best = 0.0
+    for lag in range(0, min(5, nf - 4)):
+        a = r_env[: nf - lag]
+        b = m_env[lag:]
+        if float(np.std(a)) > 1e-6 and float(np.std(b)) > 1e-6:
+            c = float(np.corrcoef(a, b)[0, 1])
+            if c > best:
+                best = c
+    return best
+
+
 def filter_echo_segments(
     mic_segments: list[dict[str, Any]],
     remote_segments: list[dict[str, Any]],
@@ -311,8 +584,9 @@ def filter_echo_segments(
     sr: int = SAMPLE_RATE,
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Suppress speaker bleed / acoustic echo when user does not wear headphones.
-    Drops mic segments that overlap remote segments with matching text or much higher remote energy.
+    Suppress residual speaker bleed / acoustic echo when user does not wear headphones.
+    Uses 1-to-1 text similarity, concatenated-remote containment ratio (for split fragments),
+    and local acoustic envelope correlation + remote energy dominance.
     Returns (filtered_mic_segments, dropped_count).
     """
     if not mic_segments or not remote_segments:
@@ -326,19 +600,23 @@ def filter_echo_segments(
         m_end = float(m["end"])
         m_norm = _normalize_text(str(m.get("text", "")))
         m_rms = segment_rms(mic_samples, m_start, m_end, sr)
+        r_rms_local = segment_rms(remote_samples, max(0.0, m_start - 0.3), m_end + 0.3, sr)
 
         is_echo = False
+        overlapping_remote_norms: list[str] = []
+
         for r in remote_segments:
             r_start = float(r["start"])
             r_end = float(r["end"])
-            # Allow +/- 0.8s slack for acoustic playback + AEC latency
-            ov = _overlap_ratio(m_start, m_end, r_start - 0.8, r_end + 0.8)
-            if ov < 0.35:
+            # Allow +/- 1.0s slack for acoustic playback + AEC latency
+            ov = _overlap_ratio(m_start, m_end, r_start - 1.0, r_end + 1.0)
+            if ov < 0.30:
                 continue
 
             r_norm = _normalize_text(str(r.get("text", "")))
             if not m_norm or not r_norm:
                 continue
+            overlapping_remote_norms.append(r_norm)
 
             text_sim = SequenceMatcher(None, m_norm, r_norm).ratio()
             r_rms = segment_rms(remote_samples, max(0.0, r_start - 0.2), r_end + 0.2, sr)
@@ -352,9 +630,98 @@ def filter_echo_segments(
                 is_echo = True
                 break
 
+        # Case 3: Partial echo fragment contained inside concatenated overlapping remote utterances
+        if not is_echo and m_norm and overlapping_remote_norms:
+            combined_remote = "".join(overlapping_remote_norms)
+            matched_chars = sum(
+                blk.size
+                for blk in SequenceMatcher(None, m_norm, combined_remote).get_matching_blocks()
+            )
+            containment = matched_chars / max(1, len(m_norm))
+            if (containment >= 0.65 and r_rms_local >= m_rms * 0.40) or (
+                containment >= 0.50 and r_rms_local > m_rms * 1.3
+            ):
+                is_echo = True
+
+        # Case 4: Strong local acoustic envelope correlation + remote clearly dominates mic
+        if not is_echo and overlapping_remote_norms and r_rms_local > max(0.015, m_rms * 1.35):
+            if _local_envelope_corr(mic_samples, remote_samples, m_start, m_end, sr=sr) >= 0.55:
+                is_echo = True
+
         if is_echo:
             dropped += 1
         else:
             kept.append(m)
 
     return kept, dropped
+
+
+def find_safe_cut_point(
+    samples: np.ndarray,
+    sr: int = SAMPLE_RATE,
+    min_sec: float = 10.0,
+    max_sec: float = 26.0,
+    silence_sec: float = 0.35,
+    frame_ms: int = 30,
+) -> float | None:
+    """
+    Find a pause-aligned cut offset (seconds from start of `samples`) for live incremental ASR.
+    - Returns None when `samples` is shorter than `min_sec`, or between `min_sec` and `max_sec`
+      while the speaker is still mid-sentence without a pause.
+    - When a silence gap >= `silence_sec` exists in `[min_sec, min(dur, max_sec)]`, returns the
+      midpoint of the latest pause so sentences are not chopped mid-word.
+    - When `dur >= max_sec` with continuous speech, falls back to the quietest 90ms window inside
+      the last 4 seconds so live latency stays bounded.
+    """
+    if samples.size == 0 or sr <= 0:
+        return None
+    total_dur = samples.size / float(sr)
+    if total_dur < min_sec:
+        return None
+
+    frame_len = max(1, int(sr * frame_ms / 1000))
+    usable_len = min(samples.size, int(max_sec * sr))
+    n_frames = usable_len // frame_len
+    if n_frames <= 0:
+        return None
+
+    trimmed = samples[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(trimmed**2, axis=1))
+    noise_floor = min(0.006, float(np.percentile(rms, 20)))
+    silence_thresh = max(0.0085, noise_floor * 2.4)
+
+    min_frame = max(0, int((min_sec * 1000.0) / frame_ms))
+    needed_silent_frames = max(2, int(round((silence_sec * 1000.0) / frame_ms)))
+
+    # Search backward from the end of the search window for the latest sustained pause
+    run_end: int | None = None
+    run_len = 0
+    for idx in range(n_frames - 1, min_frame - 1, -1):
+        if rms[idx] < silence_thresh:
+            if run_end is None:
+                run_end = idx
+            run_len += 1
+            if run_len >= needed_silent_frames:
+                # Expand slightly backward to find full pause center
+                start_idx = idx
+                while start_idx > min_frame and rms[start_idx - 1] < silence_thresh:
+                    start_idx -= 1
+                mid_frame = (start_idx + run_end + 1) / 2.0
+                return round(min(total_dur, mid_frame * frame_ms / 1000.0), 2)
+        else:
+            run_end = None
+            run_len = 0
+
+    # No clean pause found yet; if under max_sec wait for natural pause
+    if total_dur < max_sec:
+        return None
+
+    # Continuous speech hit max_sec: cut at quietest 90ms window in the trailing 4 seconds
+    tail_start = max(min_frame, n_frames - int((4.0 * 1000.0) / frame_ms))
+    if n_frames - tail_start >= 3:
+        smooth = np.convolve(rms[tail_start:n_frames], np.ones(3) / 3.0, mode="valid")
+        best_rel = int(np.argmin(smooth)) + 1
+        cut_frame = tail_start + best_rel
+        return round(min(total_dur, cut_frame * frame_ms / 1000.0), 2)
+    return round(min(total_dur, max_sec), 2)
+

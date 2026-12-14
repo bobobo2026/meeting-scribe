@@ -141,12 +141,20 @@ async function main() {
     outfile: resolve(DIST_DIR, "content/tencent-meeting.js"),
   });
 
-  // 3. Verify no forbidden underscore-prefixed files exist in extension/dist
+  // 3. Verify no forbidden underscore-prefixed or internal governance files exist in extension/dist
   const foundUnderscore = execFileSync("find", [DIST_DIR, "-name", "_*"], {
     encoding: "utf-8",
   }).trim();
   if (foundUnderscore) {
     throw new Error(`Found forbidden underscore-prefixed files in dist:\n${foundUnderscore}`);
+  }
+  const foundInternal = execFileSync(
+    "find",
+    [DIST_DIR, "(", "-name", "ops", "-o", "-name", "AGENTS.md", "-o", "-name", "*.pem", "-o", "-name", ".env*", ")"],
+    { encoding: "utf-8" }
+  ).trim();
+  if (foundInternal) {
+    throw new Error(`Found forbidden internal/secret files in dist:\n${foundInternal}`);
   }
 
   console.log("✅ Chrome 插件构建完成:", DIST_DIR);

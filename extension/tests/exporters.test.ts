@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  exportActionItemsForWechat,
+  exportSummaryForWechat,
   exportToJson,
   exportToMarkdown,
   exportToSrt,
@@ -80,5 +82,18 @@ describe("exporters", () => {
     const parsed = JSON.parse(jsonStr);
     expect(parsed.audioBlob).toBeUndefined();
     expect(parsed.segments).toHaveLength(2);
+  });
+
+  it("exports WeChat-ready plain text for action items and summary", () => {
+    const actionsText = exportActionItemsForWechat(sampleMeeting);
+    expect(actionsText).toContain("✅ 会议待办｜Q4产品需求评审会");
+    expect(actionsText).toContain("1. 【王总】由小李负责测试（本周五）");
+    expect(actionsText).not.toContain("| --- |");
+
+    const summaryText = exportSummaryForWechat(sampleMeeting);
+    expect(summaryText).toContain("📋 会议纪要｜Q4产品需求评审会");
+    expect(summaryText).toContain("【核心摘要】");
+    expect(summaryText).toContain("【待办行动项】");
+    expect(summaryText).toContain("1. 【王总】由小李负责测试（本周五）");
   });
 });

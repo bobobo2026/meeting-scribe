@@ -122,13 +122,21 @@ final class Wav16kTrackWriter {
     }
 
     private func writeSamplesLocked(_ samples: [Int16]) {
+        let byteCount = samples.count * MemoryLayout<Int16>.size
+        #if _endian(little)
+        samples.withUnsafeBytes { rawBuf in
+            if let base = rawBuf.baseAddress {
+                try? fileHandle.write(contentsOf: Data(bytes: base, count: byteCount))
+            }
+        }
+        #else
         var leSamples = samples.map { $0.littleEndian }
-        let byteCount = leSamples.count * MemoryLayout<Int16>.size
         leSamples.withUnsafeMutableBytes { rawBuf in
             if let base = rawBuf.baseAddress {
                 try? fileHandle.write(contentsOf: Data(bytes: base, count: byteCount))
             }
         }
+        #endif
         samplesWritten += Int64(samples.count)
         unsyncedSamples += Int64(samples.count)
     }
@@ -1072,7 +1080,11 @@ func runAudioSelfTest() -> Bool {
             return false
         }
 
-        // 4. Test Tencent Meeting monitor probe
+        // 4. Test Tencent Meeting monitor probe & ensure self-app never matches Tencent Meeting
+        guard TencentMeetingMonitor.runSelfTest() else {
+            fputs("Self-test failed: TencentMeetingMonitor identity matching regression\n", stderr)
+            return false
+        }
         let tmState = TencentMeetingMonitor.probeCurrentState()
         guard ["not_running", "standby", "in_meeting"].contains(tmState.rawValue) else {
             fputs("Self-test failed: invalid TM state\n", stderr)

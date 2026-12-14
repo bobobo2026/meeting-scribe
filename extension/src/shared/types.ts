@@ -50,6 +50,7 @@ export interface MeetingRecord {
   mode: CaptureMode;
   language: string;
   echoFilteredCount: number;
+  acousticEchoMutedSec?: number;
   segments: TranscriptSegment[];
   speakerStats: SpeakerStat[];
   speakerEmbeddings: Record<string, number[]>;
@@ -59,6 +60,7 @@ export interface MeetingRecord {
   remoteBlob?: Blob;
   audioUrl?: string;
   nativeSessionId?: string;
+  diarizerModel?: string;
 }
 
 export interface AppSettings {
@@ -103,6 +105,8 @@ export interface VoiceprintItem {
   samplesCount: number;
   updatedAt: string;
   embeddingDim?: number;
+  model?: string;
+  needsUpgrade?: boolean;
 }
 
 export interface DetectedParticipantsSnapshot {

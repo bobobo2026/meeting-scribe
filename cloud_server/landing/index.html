@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Meeting Scribe（会议纪要助手）· macOS &amp; Windows 免录屏双轨会议录音、本地免费 Whisper 转写与 CAM++ 声纹纪要</title>
+    <meta
+      name="description"
+      content="免费开源、本地优先的全平台 AI 会议录音与声纹纪要桌面端（macOS CoreAudio 原生 + Windows 10/11 WASAPI 免录屏双轨 + Chrome MV3 扩展）。无需会议主持人权限、无 Bot 进房、戴耳机也能录清全员，支持腾讯会议、飞书、钉钉、Zoom、Google Meet、Teams，内置 Apple Silicon MLX Whisper / Faster-Whisper 免费离线转写与 192 维 CAM++ 声纹认人。"
+    />
+    <meta
+      name="keywords"
+      content="Meeting Scribe,会议纪要助手,腾讯会议免费转文字,飞书会议免费逐字稿,钉钉会议录音转文字,Zoom local meeting transcription,Google Meet AI notes,Microsoft Teams WASAPI recorder,Apple Silicon MLX Whisper,Faster-Whisper,CAM++ 声纹识别,说话人分离,本地离线语音转文字"
+    />
+    <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large" />
+    <link rel="canonical" href="https://spacebit.cn/meeting-scribe/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Meeting Scribe（会议纪要助手）· 全平台本地免费 AI 会议逐字稿与声纹纪要" />
+    <meta
+      property="og:description"
+      content="macOS &amp; Windows 双端原生免录屏双轨录音 + Chrome 扩展，支持腾讯会议 / 飞书 / 钉钉 / Zoom / Meet / Teams，本机免费 Whisper + 192 维 CAM++ 声纹认人。"
+    />
+    <meta property="og:url" content="https://spacebit.cn/meeting-scribe/" />
+    <meta property="og:site_name" content="Meeting Scribe · SpaceBit" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Meeting Scribe · Local-First AI Meeting Recorder &amp; CAM++ Speaker Diarization" />
+    <meta
+      name="twitter:description"
+      content="Free open-source dual-track meeting recorder for macOS, Windows (WASAPI) &amp; Chrome. Local MLX / Faster-Whisper + 192-dim CAM++ voiceprint memory."
+    />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "Meeting Scribe（会议纪要助手）",
+            "alternateName": ["Meeting Scribe", "腾讯会议纪要助手"],
+            "applicationCategory": "ProductivityApplication",
+            "operatingSystem": "macOS 14.2+ (Apple Silicon), Windows 10/11 (x64), Chrome / Edge (Manifest V3)",
+            "softwareVersion": "0.4.8",
+            "url": "https://spacebit.cn/meeting-scribe/",
+            "downloadUrl": "https://spacebit.cn/meeting-scribe/",
+            "installUrl": "https://spacebit.cn/meeting-scribe/",
+            "codeRepository": "https://github.com/bobobo2026/meeting-scribe",
+            "license": "https://opensource.org/licenses/MIT",
+            "description": "开源免费的本地优先 AI 会议录音、逐字稿转写与声纹纪要助手。采用物理双轨纯音频直录（左声道麦克风=我，右声道系统音频=远端参会人），无机器人进房、戴耳机亦可录清全员，支持腾讯会议、飞书会议、钉钉、企业微信、Zoom、Google Meet、Microsoft Teams 及线下会议。",
+            "featureList": [
+              "macOS CoreAudio & Windows WASAPI 免录屏纯音频双轨直录",
+              "Apple Silicon MLX Whisper (whisper-large-v3-turbo) 与 Faster-Whisper 免费离线转写",
+              "192 维 3D-Speaker CAM++ ONNX 说话人分离与跨会议声纹记忆",
+              "结构化会议摘要、关键决议、待办清单与 Markdown/TXT/SRT/JSON/WAV 多格式导出"
+            ],
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "CNY"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "没有腾讯会议、飞书或 Zoom 主持人权限，也没有云录制功能，可以使用吗？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "可以。Meeting Scribe 通过 macOS CoreAudio、Windows WASAPI 或 Chrome 系统音频接口在本机采集双轨声音，完全不依赖会议软件主持人权限，也不会向会议室加入任何 Bot 或触发云录制通知。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "戴着耳机或 AirPods 开会，能同时录下自己和远端参会人的声音吗？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "可以。左声道直接采集你的麦克风，右声道直接捕获系统音频输出，戴耳机还能从物理上避免外放回声；macOS 与 Windows 原生桌面端也支持通话中途插拔蓝牙耳机不断录。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "语音转写和团队声纹库是否免费且保留在本机？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "是的。Apple Silicon Mac 默认使用本机 mlx-whisper，Windows 默认使用本机 faster-whisper（支持 NVIDIA CUDA GPU 加速），配合本地 192 维 CAM++ ONNX 声纹模型实现无限时长 0 费用离线转写与跨会议认人。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "支持哪些线上会议软件和线下会议场景？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "天然支持腾讯会议（含通话状态自动感知与自动开录）、飞书会议、钉钉、企业微信、Zoom、Google Meet、Microsoft Teams、Webex、Slack、Discord 等所有桌面或网页会议，并支持仅麦克风模式录制线下会议室讨论或直接导入历史音频文件。"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+    <style>
+      :root {
+        --bg: #070b14;
+        --card: #0f172a;
+        --border: #1e293b;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #10b981;
+        --accent-2: #38bdf8;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(circle at top center, rgba(16, 185, 129, 0.14), transparent 48%), var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+        line-height: 1.6;
+        padding: 40px 20px 64px;
+      }
+      .wrap {
+        max-width: 840px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 24px;
+      }
+      .hero {
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        padding: 36px 32px;
+        text-align: center;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.4);
+      }
+      .logo {
+        width: 68px;
+        height: 68px;
+        border-radius: 18px;
+        margin: 0 auto 16px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 32px;
+        background: linear-gradient(135deg, #059669, #0f766e);
+        box-shadow: 0 12px 28px rgba(16, 185, 129, 0.3);
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 30px;
+        letter-spacing: -0.02em;
+      }
+      .sub {
+        color: var(--muted);
+        font-size: 15px;
+        margin: 0 auto 22px;
+        max-width: 620px;
+      }
+      .os-tabs {
+        display: inline-flex;
+        padding: 4px;
+        gap: 4px;
+        background: #090e1a;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        margin-bottom: 20px;
+      }
+      .os-tab {
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        padding: 8px 18px;
+        border-radius: 9px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.18s ease;
+      }
+      .os-tab.active {
+        background: rgba(16, 185, 129, 0.18);
+        color: #ecfdf5;
+        box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.45);
+      }
+      .os-panel { display: none; }
+      .os-panel.active { display: block; }
+      .meta-pills {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        margin-bottom: 22px;
+      }
+      .pill {
+        background: #111827;
+        border: 1px solid var(--border);
+        color: #cbd5e1;
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 12.5px;
+      }
+      .pill.ok {
+        border-color: rgba(16, 185, 129, 0.45);
+        color: #a7f3d0;
+        background: rgba(16, 185, 129, 0.12);
+      }
+      .cta-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: linear-gradient(135deg, #10b981, #059669);
+        color: #fff;
+        text-decoration: none;
+        padding: 13px 26px;
+        border-radius: 12px;
+        font-weight: 700;
+        font-size: 15px;
+        box-shadow: 0 10px 24px rgba(16, 185, 129, 0.32);
+        transition: transform 0.15s ease, opacity 0.15s ease;
+      }
+      .btn-primary:hover { transform: translateY(-1px); opacity: 0.96; }
+      .btn-ghost {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: #111827;
+        border: 1px solid var(--border);
+        color: var(--text);
+        padding: 13px 20px;
+        border-radius: 12px;
+        font-weight: 600;
+        font-size: 14px;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      .cmd-box {
+        background: #090e1a;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 12px 14px;
+        text-align: left;
+        margin-top: 10px;
+      }
+      .cmd-label {
+        font-size: 12px;
+        color: #6ee7b7;
+        margin-bottom: 6px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+      }
+      .cmd-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12.5px;
+        color: #e2e8f0;
+        word-break: break-all;
+        user-select: all;
+      }
+      .copy-btn {
+        background: rgba(16, 185, 129, 0.15);
+        border: 1px solid rgba(16, 185, 129, 0.4);
+        color: #a7f3d0;
+        border-radius: 8px;
+        padding: 4px 10px;
+        font-size: 12px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 14px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 18px 20px;
+      }
+      .card h3 {
+        margin: 0 0 8px;
+        font-size: 15px;
+        color: #f8fafc;
+      }
+      .card p {
+        margin: 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .notes-card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 18px 22px;
+      }
+      .notes-card h3 {
+        margin: 0 0 8px;
+        font-size: 15px;
+        color: #6ee7b7;
+      }
+      .notes-pre {
+        margin: 0;
+        white-space: pre-wrap;
+        font-family: inherit;
+        font-size: 13.5px;
+        color: #cbd5e1;
+      }
+      .foot {
+        text-align: center;
+        font-size: 12px;
+        color: #64748b;
+      }
+      .foot a {
+        color: #6ee7b7;
+        text-decoration: none;
+      }
+      .foot a:hover { text-decoration: underline; }
+      .faq-list {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 12px;
+      }
+      .faq-item {
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px 16px;
+      }
+      .faq-item h4 {
+        margin: 0 0 6px;
+        font-size: 13.5px;
+        color: #e2e8f0;
+      }
+      .faq-item p {
+        margin: 0;
+        font-size: 12.5px;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <section class="hero">
+        <div class="logo">🎙️</div>
+        <h1>Meeting Scribe · 会议纪要助手</h1>
+        <p class="sub">
+          开源免费的全平台纯音频双轨会议录音与 AI 声纹纪要桌面端（macOS 原生 + Windows WASAPI + Chrome 扩展）：支持腾讯会议 / 飞书 / 钉钉 / Zoom / Meet / Teams，不录屏、无机器人进房、戴耳机也能录清全员，本机免费 Whisper + 192 维 CAM++ 声纹认人开箱即用。
+        </p>
+
+        <div class="os-tabs" role="tablist">
+          <button id="tabMac" class="os-tab active" type="button" data-os="mac">🍎 macOS（Apple Silicon）</button>
+          <button id="tabWin" class="os-tab" type="button" data-os="win">🪟 Windows 10 / 11（64位）</button>
+        </div>
+
+        <!-- macOS panel -->
+        <div id="panelMac" class="os-panel active">
+          <div class="meta-pills">
+            <span id="verPillMac" class="pill ok">最新版本检测中...</span>
+            <span class="pill">Apple Silicon (M1/M2/M3/M4)</span>
+            <span class="pill">macOS 14.2+</span>
+            <span class="pill">应用内一键热更新</span>
+          </div>
+
+          <div class="cta-row">
+            <a id="btnDmg" class="btn-primary" href="/meeting-scribe/releases/latest.json">⬇️ 下载 Mac 安装包 (.dmg)</a>
+            <a id="btnZipMac" class="btn-ghost" href="/meeting-scribe/releases/latest.json">📦 下载免挂载包 (.zip)</a>
+          </div>
+
+          <div class="cmd-box">
+            <div class="cmd-label">
+              <span>🚀 推荐：终端一行命令安装（免 macOS 首次未知开发者弹窗，3 秒装好并自动打开）</span>
+              <button class="copy-btn" type="button" data-copy="installCmdMac">复制命令</button>
+            </div>
+            <div id="installCmdMac" class="cmd-code">curl -fsSL https://spacebit.cn/meeting-scribe/install.sh | bash</div>
+          </div>
+        </div>
+
+        <!-- Windows panel -->
+        <div id="panelWin" class="os-panel">
+          <div class="meta-pills">
+            <span id="verPillWin" class="pill ok">Windows 版本检测中...</span>
+            <span class="pill">Windows 10 / 11 (x64)</span>
+            <span class="pill">WASAPI 原生双轨纯音频</span>
+            <span class="pill">免装 Python / .NET</span>
+          </div>
+
+          <div class="cta-row">
+            <a id="btnZipWin" class="btn-primary" href="/meeting-scribe/releases/latest-win.json">⬇️ 下载 Windows 绿色完整包 (.zip)</a>
+          </div>
+
+          <div class="cmd-box">
+            <div class="cmd-label">
+              <span>🚀 推荐：PowerShell 一行命令安装（自动装好、免 SmartScreen 拦截并创建桌面快捷方式）</span>
+              <button class="copy-btn" type="button" data-copy="installCmdWin">复制命令</button>
+            </div>
+            <div id="installCmdWin" class="cmd-code">irm https://spacebit.cn/meeting-scribe/install.ps1 | iex</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="grid">
+        <div class="card">
+          <h3>① 全平台会议免录屏双轨直录</h3>
+          <p>无需手动配置 Python 或 API Key。1 秒进入工作台点「开始录音」，通吃腾讯会议、飞书、钉钉、Zoom、Google Meet、Teams，无弹窗录清「我」与远端所有人。</p>
+        </div>
+        <div class="card">
+          <h3>② 本机免费 Whisper + 192 维 CAM++ 声纹认人</h3>
+          <p>一键启用免费离线语音转写（Mac 用 MLX Whisper Turbo，Windows 用 Faster-Whisper 支持 CUDA GPU 加速），结合 3D-Speaker CAM++ 声纹记忆认一次同事、下次自动实名。</p>
+        </div>
+        <div class="card">
+          <h3>③ 结构化纪要、5 格式导出与热更新</h3>
+          <p>散会即出摘要、关键决议与待办行动项，支持一键复制发微信或导出 .md / .txt / .srt / .json / .wav；客户端与 Chrome 扩展源代码完全 MIT 开源。</p>
+        </div>
+      </section>
+
+      <section class="faq-list" aria-label="常见问题">
+        <div class="faq-item">
+          <h4>没有会议主持人/云录制权限可以用吗？</h4>
+          <p>可以。系统音频与麦克风均在本机物理隔离采集，无需主持人授权，也不会向会议室发送任何录屏提示或 AI 机器人。</p>
+        </div>
+        <div class="faq-item">
+          <h4>戴耳机或 AirPods 开会能录到对方声音吗？</h4>
+          <p>可以。macOS CoreAudio 与 Windows WASAPI 直接捕获扬声器/耳机输出音频，且支持通话中途插拔耳机不断录。</p>
+        </div>
+      </section>
+
+      <section id="notesCard" class="notes-card" style="display: none">
+        <h3>📝 当前版本更新内容</h3>
+        <pre id="notesBody" class="notes-pre"></pre>
+      </section>
+
+      <div id="footTip" class="foot">
+        如果通过浏览器下载首次打开遇到系统安全提示：macOS 可在「系统设置 → 隐私与安全性」点「仍要打开」；Windows 可在 SmartScreen 弹窗点「更多信息 → 仍要运行」，或直接使用上方一行命令安装。<br />
+        <a href="https://github.com/bobobo2026/meeting-scribe" target="_blank" rel="noopener noreferrer">GitHub 开源仓库 (MIT License · macOS / Windows / Chrome 扩展源码)</a>
+        ·
+        <a href="https://github.com/bobobo2026/meeting-scribe/releases" target="_blank" rel="noopener noreferrer">所有历史版本与校验清单</a>
+      </div>
+    </div>
+
+    <script>
+      (async function () {
+        const manifests = { mac: null, win: null };
+        let activeOs = /Windows/i.test(navigator.userAgent) ? "win" : "mac";
+
+        function setOs(os) {
+          activeOs = os;
+          document.getElementById("tabMac").classList.toggle("active", os === "mac");
+          document.getElementById("tabWin").classList.toggle("active", os === "win");
+          document.getElementById("panelMac").classList.toggle("active", os === "mac");
+          document.getElementById("panelWin").classList.toggle("active", os === "win");
+          const cur = manifests[os];
+          const notesCard = document.getElementById("notesCard");
+          if (cur && cur.notes) {
+            document.getElementById("notesBody").textContent = cur.notes;
+            notesCard.style.display = "block";
+          } else {
+            notesCard.style.display = "none";
+          }
+        }
+
+        document.getElementById("tabMac").addEventListener("click", () => setOs("mac"));
+        document.getElementById("tabWin").addEventListener("click", () => setOs("win"));
+        setOs(activeOs);
+
+        document.querySelectorAll(".copy-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const targetId = btn.getAttribute("data-copy");
+            const el = targetId ? document.getElementById(targetId) : null;
+            if (!el) return;
+            try {
+              await navigator.clipboard.writeText(el.textContent.trim());
+              btn.textContent = "✅ 已复制";
+              setTimeout(() => (btn.textContent = "复制命令"), 1800);
+            } catch {
+              btn.textContent = "请手动复制";
+            }
+          });
+        });
+
+        async function loadMac() {
+          try {
+            const resp = await fetch("/meeting-scribe/releases/latest.json?t=" + Date.now());
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            const data = await resp.json();
+            manifests.mac = data;
+            const ver = data.version || "0.4.8";
+            const dmgMb = data.dmgSizeBytes ? (data.dmgSizeBytes / 1048576).toFixed(1) + " MB" : "";
+            const zipMb = data.sizeBytes ? (data.sizeBytes / 1048576).toFixed(1) + " MB" : "";
+            document.getElementById("verPillMac").textContent = "最新版本 v" + ver;
+            const btnDmg = document.getElementById("btnDmg");
+            const btnZip = document.getElementById("btnZipMac");
+            if (data.dmgUrl) {
+              btnDmg.href = data.dmgUrl;
+              btnDmg.textContent = "⬇️ 下载 Mac 安装包 v" + ver + (dmgMb ? " (" + dmgMb + ")" : "");
+            }
+            if (data.downloadUrl) {
+              btnZip.href = data.downloadUrl;
+              btnZip.textContent = "📦 下载压缩包" + (zipMb ? " (" + zipMb + ")" : "");
+            }
+            if (activeOs === "mac") setOs("mac");
+          } catch {
+            document.getElementById("verPillMac").textContent = "版本信息加载中";
+          }
+        }
+
+        async function loadWin() {
+          try {
+            const resp = await fetch("/meeting-scribe/releases/latest-win.json?t=" + Date.now());
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            const data = await resp.json();
+            manifests.win = data;
+            const ver = data.version || "0.4.8";
+            const zipMb = data.sizeBytes ? (data.sizeBytes / 1048576).toFixed(1) + " MB" : "";
+            document.getElementById("verPillWin").textContent = "最新版本 v" + ver;
+            const btnZip = document.getElementById("btnZipWin");
+            if (data.downloadUrl) {
+              btnZip.href = data.downloadUrl;
+              btnZip.textContent = "⬇️ 下载 Windows 完整包 v" + ver + (zipMb ? " (" + zipMb + ")" : "");
+            }
+            if (activeOs === "win") setOs("win");
+          } catch {
+            document.getElementById("verPillWin").textContent = "Windows 版本即将上线";
+          }
+        }
+
+        await Promise.all([loadMac(), loadWin()]);
+      })();
+    </script>
+  </body>
+</html>

@@ -107,6 +107,45 @@ export function exportToMarkdown(meeting: MeetingRecord): string {
   return lines.join("\n");
 }
 
+export function exportActionItemsForWechat(meeting: MeetingRecord): string {
+  const items = meeting.analysis?.actionItems || [];
+  if (!items.length) return "";
+  const lines: string[] = [`✅ 会议待办｜${meeting.title}`, ""];
+  items.forEach((item, idx) => {
+    const owner = (item.owner || "待认领").trim();
+    const task = (item.task || "").trim();
+    const deadline = (item.deadline || "待定").trim();
+    lines.push(`${idx + 1}. 【${owner}】${task}（${deadline}）`);
+  });
+  return lines.join("\n");
+}
+
+export function exportSummaryForWechat(meeting: MeetingRecord): string {
+  const lines: string[] = [`📋 会议纪要｜${meeting.title}`];
+  if (meeting.durationSec > 0) {
+    lines.push(`时长：${formatMmSs(meeting.durationSec)}`);
+  }
+  if (meeting.analysis?.summary) {
+    lines.push("", "【核心摘要】", meeting.analysis.summary.trim());
+  }
+  if (meeting.analysis?.keyDecisions?.length) {
+    lines.push("", "【关键决议】");
+    meeting.analysis.keyDecisions.forEach((d, idx) => {
+      lines.push(`${idx + 1}. ${d.trim()}`);
+    });
+  }
+  if (meeting.analysis?.actionItems?.length) {
+    lines.push("", "【待办行动项】");
+    meeting.analysis.actionItems.forEach((item, idx) => {
+      const owner = (item.owner || "待认领").trim();
+      const task = (item.task || "").trim();
+      const deadline = (item.deadline || "待定").trim();
+      lines.push(`${idx + 1}. 【${owner}】${task}（${deadline}）`);
+    });
+  }
+  return lines.join("\n");
+}
+
 export function exportToTxt(meeting: MeetingRecord): string {
   const header = [
     `会议主题：${meeting.title}`,

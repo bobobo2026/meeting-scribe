@@ -15,16 +15,27 @@ server/*.egg-info/
 
 # Build outputs & release archives
 extension/dist/
-macos/build/
+dist/
 release/
+macos/build/
+windows/build/
+windows/**/bin/
+windows/**/obj/
+windows/MeetingScribe.WinApp/AppIcon.ico
 *.zip
 *.dmg
 *.app/
 
-# Secrets & local configuration
+# Internal CEO governance, local agent docs & deploy scripts (NEVER expose publicly)
+ops/
+ops/ceo/
+AGENTS.md
+CLAUDE.md
+scripts/deploy-cloud-hub.sh
 .env
 .env.*
 !.env.example
+!**/.env.example
 *.pem
 *.key
 

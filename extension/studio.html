@@ -1,330 +1,572 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" data-accent="emerald">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Meeting Scribe - 全平台双轨会议录音与 AI 声纹纪要工作台</title>
+    <meta name="color-scheme" content="dark light" />
+    <title>会议纪要助手</title>
+    <script>
+      (function () {
+        try {
+          var q = new URLSearchParams(location.search);
+          var t = q.get("theme") || localStorage.getItem("ms_theme") || "system";
+          var a = q.get("accent") || localStorage.getItem("ms_accent") || "emerald";
+          var dark = t === "dark" || (t === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+          document.documentElement.dataset.accent = a;
+        } catch (e) {}
+      })();
+    </script>
     <link rel="stylesheet" href="./src/studio/studio.css" />
   </head>
-  <body>
+  <body data-view="idle">
+    <div class="app-bg" aria-hidden="true"></div>
+
     <div class="app-shell">
+      <!-- ============ Top bar ============ -->
       <header class="topbar">
-        <div class="brand-group">
-          <div class="brand-badge">🎙️</div>
-          <div>
-            <div class="brand-title">Meeting Scribe 会议纪要助手</div>
-            <div class="brand-sub">支持腾讯会议 / 飞书 / 钉钉 / Zoom / Meet / Teams 及线下会议 · 双轨录音 · 声纹认人 · 纪要导出</div>
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3.5"/></svg>
           </div>
+          <div class="brand-text">
+            <div class="brand-title">会议纪要助手</div>
+          </div>
+          <span id="tencentMeetingPill" class="pill subtle hidden">腾讯会议未运行</span>
         </div>
-        <div class="topbar-actions">
-          <span id="tencentMeetingPill" class="pill subtle hidden">检测腾讯会议...</span>
-          <label id="autoRecordWrap" class="auto-rec-chip hidden" title="检测到进入腾讯会议通话时自动开始双轨录音">
-            <input id="autoRecordChk" type="checkbox" />
-            <span>⚡ 进腾讯会议自动录</span>
-          </label>
-          <span id="enginePill" class="pill warn">检测引擎中...</span>
-          <button id="btnRefreshEngine" class="ghost-btn" type="button" title="重新检测本地引擎">🔄 检测引擎</button>
-          <button id="btnHistory" class="ghost-btn" type="button">📚 历史记录 (<span id="historyCount">0</span>)</button>
-          <button id="btnVoiceprints" class="ghost-btn" type="button">🧬 声纹库</button>
-          <button id="btnSettings" class="ghost-btn" type="button">⚙️ 设置</button>
-        </div>
+
+        <nav class="topbar-actions">
+          <button id="btnHistory" class="icon-btn" type="button" title="历史会议">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3.5 2"/></svg>
+            <span>历史</span>
+            <span id="historyCount" class="count-dot">0</span>
+          </button>
+          <button id="btnVoiceprints" class="icon-btn" type="button" title="团队声纹库">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 10v4"/><path d="M7 6v12"/><path d="M11 3v18"/><path d="M15 7v10"/><path d="M19 9v6"/></svg>
+            <span>声纹库</span>
+          </button>
+          <button id="btnSettings" class="icon-btn" type="button" title="设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 6h10"/><path d="M17 6h4"/><path d="M3 12h4"/><path d="M11 12h10"/><path d="M3 18h12"/><path d="M19 18h2"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>
+            <span>设置</span>
+          </button>
+        </nav>
       </header>
 
-      <div id="recoveryBanner" class="banner hidden">
-        <span>⚠️ 检测到上次未保存完成的录音缓存（<strong id="recoveryTitle"></strong>），是否立即恢复分析？</span>
-        <div class="banner-actions">
-          <button id="btnRecoverDraft" class="sm-primary-btn" type="button">恢复并分析</button>
-          <button id="btnDiscardDraft" class="sm-ghost-btn" type="button">忽略丢弃</button>
+      <!-- ============ Notices ============ -->
+      <div class="notice-stack">
+        <div id="tmCallBanner" class="notice notice-live hidden">
+          <span class="notice-pulse" aria-hidden="true"></span>
+          <div class="notice-body">
+            <strong>腾讯会议正在通话中</strong>
+            <span>一键开始录音，自动记录你和所有参会人的发言</span>
+          </div>
+          <div class="banner-actions">
+            <button id="btnQuickStartTm" class="btn btn-primary" type="button">立即录音</button>
+          </div>
         </div>
-      </div>
 
-      <div id="tmCallBanner" class="banner banner-success hidden">
-        <span>🟢 检测到 <strong>腾讯会议</strong> 正在通话中 — 无需选屏幕，点右侧即可纯音频录制全员发言</span>
-        <div class="banner-actions">
-          <button id="btnQuickStartTm" class="sm-primary-btn" type="button">● 立即一键录音</button>
+        <div id="recoveryBanner" class="notice hidden">
+          <div class="notice-body">
+            <strong>发现未完成的录音</strong>
+            <span>「<span id="recoveryTitle"></span>」尚未生成纪要，是否立即恢复？</span>
+          </div>
+          <div class="banner-actions">
+            <button id="btnDiscardDraft" class="btn btn-ghost" type="button">丢弃</button>
+            <button id="btnRecoverDraft" class="btn btn-primary" type="button">恢复并生成</button>
+          </div>
         </div>
-      </div>
 
-      <section class="recorder-panel">
-        <div class="recorder-controls">
-          <div class="control-row">
-            <div class="input-group title-group">
-              <label for="meetingTitle">会议主题</label>
-              <input id="meetingTitle" type="text" placeholder="输入会议名称，例如：产品周会" />
-            </div>
-            <div class="input-group">
-              <label for="captureMode">采集模式</label>
-              <select id="captureMode">
-                <option value="dual">双轨全量（我的麦 + 会议/系统音频）</option>
-                <option value="system_only">仅录系统/会议音频</option>
-                <option value="mic_only">仅录麦克风（线下多人开会）</option>
-              </select>
-            </div>
-            <div class="input-group compact">
-              <label for="expectedSpeakers">远端人数</label>
-              <select id="expectedSpeakers">
-                <option value="">自动识别</option>
-                <option value="1">1 人</option>
-                <option value="2">2 人</option>
-                <option value="3">3 人</option>
-                <option value="4">4 人</option>
-                <option value="5">5 人</option>
-                <option value="6">6 人</option>
-              </select>
+        <div id="updateBanner" class="notice notice-accent hidden">
+          <div class="notice-body update-banner-body">
+            <strong id="updateBannerText">发现新版本</strong>
+            <div id="updateBannerNotes" class="update-notes hidden"></div>
+            <div id="updateProgressTrack" class="thin-track hidden">
+              <div id="updateProgressFill" class="thin-fill" style="width: 0%"></div>
             </div>
           </div>
+          <div class="banner-actions">
+            <button id="btnDismissUpdate" class="btn btn-ghost" type="button">稍后</button>
+            <button id="btnInstallUpdate" class="btn btn-primary" type="button">更新并重启</button>
+          </div>
+        </div>
 
-          <div class="action-bar">
-            <div class="rec-buttons">
-              <button id="btnStart" class="primary-btn" type="button">● 开始双轨录音</button>
-              <button id="btnPause" class="secondary-btn hidden" type="button">⏸ 暂停</button>
-              <button id="btnStop" class="danger-btn hidden" type="button">■ 结束并生成纪要</button>
-              <label class="import-btn" for="importFileInput">📁 导入已有录音</label>
-              <input id="importFileInput" type="file" accept="audio/*,video/webm,.webm,.mp3,.m4a,.wav,.ogg" class="hidden" />
+        <div id="whisperGuideCard" class="notice notice-accent hidden">
+          <div class="notice-body update-banner-body">
+            <strong id="whisperGuideTitle">启用本机 AI 语音转写</strong>
+            <div id="whisperGuideMsg" class="notice-desc">首次使用需下载一次语音模型，之后永久免费、离线可用，音频不离开你的电脑。</div>
+            <div class="wg-steps">
+              <span id="wgStepRuntime" class="wg-chip">① 本地引擎：待配置</span>
+              <span id="wgStepModel" class="wg-chip">② 语音模型：待下载</span>
             </div>
+            <div id="whisperProgressTrack" class="thin-track hidden">
+              <div id="whisperProgressFill" class="thin-fill" style="width: 0%"></div>
+            </div>
+          </div>
+          <div class="banner-actions">
+            <button id="btnOpenCloudAsrCfg" class="btn btn-ghost" type="button">使用云端识别</button>
+            <button id="btnInstallWhisper" class="btn btn-primary" type="button">一键启用</button>
+          </div>
+        </div>
+      </div>
 
+      <!-- ============ Recorder hero ============ -->
+      <section class="hero" id="heroCard">
+        <div class="hero-row">
+          <div class="hero-title-wrap">
+            <div class="hero-eyebrow" id="heroEyebrow">新会议</div>
+            <input id="meetingTitle" class="title-input" type="text" spellcheck="false" placeholder="给这场会议起个名字" />
+          </div>
+
+          <div class="hero-controls">
             <div class="timer-box">
               <span id="recStateDot" class="state-dot idle"></span>
               <span id="recTimer" class="timer-text">00:00</span>
             </div>
-          </div>
 
-          <div id="progressPanel" class="progress-panel hidden">
-            <div class="progress-head">
-              <div class="progress-title-wrap">
-                <span class="progress-spinner"></span>
-                <strong id="progressStageLabel">正在准备音频...</strong>
-              </div>
-              <div class="progress-meta">
-                <span id="progressElapsed" class="progress-elapsed">已耗时 00:00</span>
-                <span id="progressPercent" class="progress-pct">0%</span>
-              </div>
-            </div>
-            <div class="progress-track">
-              <div id="progressBarFill" class="progress-fill" style="width: 0%"></div>
-            </div>
-            <div id="progressSteps" class="progress-steps">
-              <span class="p-step" data-step="preparing">① 读取音轨</span>
-              <span class="p-step" data-step="transcribing">② 语音转写</span>
-              <span class="p-step" data-step="diarizing">③ 声纹分离</span>
-              <span class="p-step" data-step="analyzing">④ 纪要分析</span>
-            </div>
-            <div id="progressDetail" class="progress-detail">正在初始化转写任务...</div>
-            <div id="progressLatestText" class="progress-latest hidden"></div>
-          </div>
+            <label class="btn btn-ghost import-btn" for="importFileInput" title="导入已有的录音或视频文件">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/></svg>
+              <span>导入音频</span>
+            </label>
+            <input id="importFileInput" type="file" accept="audio/*,video/webm,.webm,.mp3,.m4a,.wav,.ogg,.mp4,.mov" class="hidden" />
 
-          <div id="statusMessage" class="status-banner hidden"></div>
+            <button id="btnPause" class="btn btn-ghost hidden" type="button">⏸ 暂停</button>
+            <button id="btnStop" class="btn btn-stop hidden" type="button">
+              <span class="stop-square" aria-hidden="true"></span>结束并生成纪要
+            </button>
+            <button id="btnStart" class="btn btn-record" type="button">
+              <span class="rec-glyph" aria-hidden="true"></span>开始录音
+            </button>
+          </div>
         </div>
 
-        <div class="meters-card">
-          <div class="meter-item">
-            <div class="meter-head">
-              <span>🎙️ 我的声音（麦克风）</span>
-              <span id="micDbText" class="meter-tag">待机</span>
-            </div>
+        <div class="meters">
+          <div class="meter">
+            <span class="meter-label">我</span>
             <div class="meter-track"><div id="micMeterFill" class="meter-fill mic"></div></div>
+            <span id="micDbText" class="meter-tag">待机</span>
           </div>
-          <div class="meter-item">
-            <div class="meter-head">
-              <span>🔊 远端会议（系统/网页音频）</span>
-              <span id="remoteDbText" class="meter-tag">待机</span>
-            </div>
+          <div class="meter">
+            <span class="meter-label">会议</span>
             <div class="meter-track"><div id="remoteMeterFill" class="meter-fill remote"></div></div>
+            <span id="remoteDbText" class="meter-tag">待机</span>
           </div>
-          <div id="guideNote" class="guide-note">
-            💡 <strong>录桌面会议客户端（腾讯/飞书/钉钉/Zoom/Teams 等）：</strong>点「开始双轨录音」→ 选<strong>「整个屏幕」</strong>→ 务必勾选底部<strong>「同时共享系统音频」</strong>；若用<strong>网页版会议（Google Meet/飞书/Zoom 等）</strong>，直接选对应标签页并勾选共享标签页音频即可。
+        </div>
+
+        <div id="progressPanel" class="progress-panel hidden">
+          <div class="progress-head">
+            <div class="progress-title-wrap">
+              <span class="progress-spinner"></span>
+              <strong id="progressStageLabel">正在准备...</strong>
+            </div>
+            <div class="progress-meta">
+              <span id="progressElapsed" class="progress-elapsed">已耗时 00:00</span>
+              <span id="progressPercent" class="progress-pct">0%</span>
+              <div class="progress-actions">
+                <button id="btnJobPause" class="btn btn-ghost btn-xs hidden" type="button">⏸ 暂停</button>
+                <button id="btnJobCancel" class="btn btn-ghost btn-xs danger-ghost hidden" type="button">取消</button>
+              </div>
+            </div>
           </div>
+          <div class="progress-track">
+            <div id="progressBarFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="progressSteps" class="progress-steps">
+            <span class="p-step" data-step="preparing">读取音频</span>
+            <span class="p-step" data-step="transcribing">语音转写</span>
+            <span class="p-step" data-step="diarizing">识别发言人</span>
+            <span class="p-step" data-step="analyzing">生成纪要</span>
+          </div>
+          <div id="progressDetail" class="progress-detail">正在初始化...</div>
+          <div id="progressLatestText" class="progress-latest hidden"></div>
         </div>
       </section>
 
       <section id="livePreviewCard" class="live-preview hidden">
-        <div class="panel-head">
-          <span>🟢 录制中实时滚动字幕预览（结束录制后将执行全局高精度重排与声纹分离）</span>
-        </div>
+        <div class="live-head">实时字幕</div>
         <div id="liveLines" class="live-lines"></div>
       </section>
 
+      <!-- ============ Welcome (idle) ============ -->
+      <section class="welcome" id="welcomePanel">
+        <div class="welcome-inner">
+          <div class="welcome-orb" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <h1 class="welcome-title">开会，交给我来记</h1>
+          <p class="welcome-sub">一键录下你和每一位参会人的声音，散会即得逐字稿、发言人与 AI 纪要。</p>
+          <div class="feature-grid">
+            <div class="feature">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3.5"/></svg>
+              </div>
+              <div class="feature-title">零打扰录音</div>
+              <div class="feature-desc">纯音频直录，不录屏、无弹窗，戴耳机也能录全</div>
+            </div>
+            <div class="feature">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7"/><path d="M18.5 14.5a6.5 6.5 0 0 1 3 5.5"/></svg>
+              </div>
+              <div class="feature-title">自动认出每个人</div>
+              <div class="feature-desc">深度声纹识别，认过一次，下次开会自动叫出名字</div>
+            </div>
+            <div class="feature">
+              <div class="feature-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+              </div>
+              <div class="feature-title">AI 纪要秒出</div>
+              <div class="feature-desc">摘要、决议、待办一目了然，一键复制发微信</div>
+            </div>
+          </div>
+          <button id="btnWelcomeHistory" class="btn btn-ghost welcome-link" type="button">查看历史会议 →</button>
+        </div>
+      </section>
+
+      <!-- ============ Workspace ============ -->
       <main class="workspace-grid">
-        <!-- Left: Transcript & Player -->
         <section class="panel transcript-panel">
           <div class="panel-head">
             <div class="panel-title-wrap">
-              <h2>逐字稿与说话人</h2>
+              <h2>逐字稿</h2>
               <span id="segmentCountBadge" class="badge">0 段</span>
-              <span id="echoBadge" class="badge subtle hidden"></span>
+              <span id="echoBadge" class="badge live-badge hidden"></span>
             </div>
             <div class="panel-tools">
-              <input id="searchTranscript" class="search-input" type="search" placeholder="搜索逐字稿关键词..." />
+              <label class="search-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input id="searchTranscript" class="search-input" type="search" placeholder="搜索" />
+              </label>
+              <details class="menu">
+                <summary class="icon-btn icon-only" title="更多">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                </summary>
+                <div class="menu-pop">
+                  <button id="btnRediarize" class="menu-item hidden" type="button">重新识别发言人</button>
+                  <button id="btnDownloadAudio" class="menu-item" type="button">导出原始录音</button>
+                </div>
+              </details>
             </div>
+          </div>
+
+          <div id="unidentifiedSpeakersBar" class="identify-bar hidden">
+            <div class="identify-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14v-2a9 9 0 0 1 18 0v2"/><path d="M21 15a2 2 0 0 1-2 2h-1v-6h1a2 2 0 0 1 2 2z"/><path d="M3 15a2 2 0 0 0 2 2h1v-6H5a2 2 0 0 0-2 2z"/></svg>
+            </div>
+            <span id="unidentifiedSpeakersText">有发言人尚未命名</span>
+            <button id="btnStartVoiceMatch" class="btn btn-primary btn-sm" type="button">听声认人</button>
           </div>
 
           <div id="speakerFilterBar" class="speaker-bar"></div>
 
+          <div id="transcriptList" class="transcript-list"></div>
+
           <div id="audioPlayerBar" class="player-bar hidden">
             <audio id="audioPlayer" controls></audio>
-            <button id="btnDownloadAudio" class="sm-ghost-btn" type="button">⬇ 下载录音 (.webm)</button>
-          </div>
-
-          <div id="transcriptList" class="transcript-list">
-            <div class="empty-state">
-              点击上方 <strong>「● 开始双轨录音」</strong> 或 <strong>「📁 导入已有录音」</strong>。<br />
-              录完后这里会呈现带时间戳与发言人区分的逐字稿，点击任意一句可回听对应位置，点击发言人标签可一键改名并记住声纹。
-            </div>
           </div>
         </section>
 
-        <!-- Right: Analysis & Downloads -->
         <section class="panel analysis-panel">
           <div class="panel-head">
             <div class="panel-title-wrap">
-              <h2>会议智能分析 & 导出</h2>
-              <span id="analysisProviderBadge" class="badge subtle">等待分析</span>
+              <h2>会议纪要</h2>
+              <span id="analysisProviderBadge" class="badge subtle">等待生成</span>
             </div>
-            <button id="btnReanalyze" class="sm-ghost-btn" type="button" disabled>✨ 重新分析</button>
+            <div class="panel-tools">
+              <button id="btnCopyWechat" class="btn btn-primary btn-sm" type="button" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></svg>
+                复制纪要
+              </button>
+              <details class="menu">
+                <summary class="icon-btn icon-only" title="导出与更多">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                </summary>
+                <div class="menu-pop">
+                  <div class="menu-label">导出</div>
+                  <button id="btnDlMd" class="menu-item" type="button" disabled>完整纪要 (.md)</button>
+                  <button id="btnDlTxt" class="menu-item" type="button" disabled>纯文本逐字稿 (.txt)</button>
+                  <button id="btnDlSrt" class="menu-item" type="button" disabled>字幕文件 (.srt)</button>
+                  <button id="btnDlJson" class="menu-item" type="button" disabled>原始数据 (.json)</button>
+                  <div class="menu-sep"></div>
+                  <button id="btnCopyMd" class="menu-item" type="button" disabled>复制 Markdown 全文</button>
+                  <button id="btnReanalyze" class="menu-item" type="button" disabled>重新生成纪要</button>
+                </div>
+              </details>
+            </div>
           </div>
 
-          <div class="export-toolbar">
-            <button id="btnDlMd" class="export-btn primary" type="button" disabled>⬇ 下载完整纪要 (.md)</button>
-            <button id="btnDlTxt" class="export-btn" type="button" disabled>⬇ 纯逐字稿 (.txt)</button>
-            <button id="btnDlSrt" class="export-btn" type="button" disabled>⬇ 时间轴字幕 (.srt)</button>
-            <button id="btnDlJson" class="export-btn" type="button" disabled>⬇ JSON</button>
-            <button id="btnCopyMd" class="export-btn" type="button" disabled>📋 复制全文</button>
-          </div>
-
-          <div id="analysisContent" class="analysis-content">
-            <div class="empty-state">
-              生成逐字稿后，这里将自动总结：<br />
-              • <strong>发言人时长与占比统计</strong><br />
-              • <strong>会议核心摘要</strong><br />
-              • <strong>关键决议与待办行动项 (Action Items)</strong><br />
-              • <strong>按时间轴拆解的议题脉络</strong>
-            </div>
-          </div>
+          <div id="analysisContent" class="analysis-content"></div>
         </section>
       </main>
     </div>
 
-    <!-- History Drawer Modal -->
+    <div id="statusMessage" class="status-banner hidden" role="status"></div>
+
+    <!-- ============ History ============ -->
     <div id="historyModal" class="modal hidden">
-      <div class="modal-card">
+      <div class="modal-card modal-lg">
         <div class="modal-head">
-          <h3>📚 本地会议历史记录</h3>
-          <button class="modal-close" data-close="historyModal" type="button">✕</button>
+          <h3>历史会议</h3>
+          <button class="modal-close" data-close="historyModal" type="button" aria-label="关闭">✕</button>
         </div>
         <div id="historyList" class="modal-body list-body"></div>
       </div>
     </div>
 
-    <!-- Voiceprint Modal -->
+    <!-- ============ Voiceprints ============ -->
     <div id="voiceprintModal" class="modal hidden">
       <div class="modal-card">
         <div class="modal-head">
-          <h3>🧬 团队声纹库（跨会议自动认人）</h3>
-          <button class="modal-close" data-close="voiceprintModal" type="button">✕</button>
+          <h3>团队声纹库</h3>
+          <button class="modal-close" data-close="voiceprintModal" type="button" aria-label="关闭">✕</button>
         </div>
         <div class="modal-body">
-          <p class="modal-hint">在逐字稿中将「参会人 A」改名为同事姓名并勾选「记住声纹」后，下次哪怕是多人远端会议混音，本地引擎也会自动认出该同事。</p>
+          <p class="modal-hint">在纪要里给发言人命名一次，以后的会议就会自动认出 TA。</p>
           <div id="voiceprintList" class="list-body"></div>
         </div>
       </div>
     </div>
 
-    <!-- Rename Speaker Modal -->
+    <!-- ============ Identify speaker ============ -->
     <div id="renameModal" class="modal hidden">
-      <div class="modal-card compact-modal">
+      <div class="modal-card rename-modal-card">
         <div class="modal-head">
-          <h3>✏️ 修改发言人名称</h3>
-          <button class="modal-close" data-close="renameModal" type="button">✕</button>
+          <h3>这是谁？<span class="rename-old">（<span id="renameOldLabel"></span>）</span></h3>
+          <button class="modal-close" data-close="renameModal" type="button" aria-label="关闭">✕</button>
         </div>
         <div class="modal-body form-stack">
-          <p class="modal-hint">将把本次会议中所有「<strong id="renameOldLabel"></strong>」批量替换为新名称：</p>
-          <input id="renameInput" type="text" placeholder="输入真实姓名，如：王总 / 张三" />
-          <div id="detectedNamesRow" class="chips-row"></div>
-          <label class="checkbox-line">
-            <input id="saveVoiceprintChk" type="checkbox" checked />
-            <span>同时保存声纹到本地团队库（下次开会自动识别）</span>
-          </label>
-          <div class="modal-footer">
-            <button id="btnConfirmRename" class="sm-primary-btn" type="button">确认替换</button>
+          <div class="rename-section">
+            <div class="rename-sec-title">听一听 TA 的声音</div>
+            <div id="renameSampleList" class="audition-list"></div>
+          </div>
+
+          <div class="rename-section">
+            <div class="rename-sec-title">从声纹库选择</div>
+            <div id="renameVoiceprintMatches" class="chips-row"></div>
+          </div>
+
+          <div id="renameMeetingSpeakersWrap" class="rename-section hidden">
+            <div class="rename-sec-title">与本场其他发言人合并</div>
+            <div id="renameMeetingSpeakersRow" class="chips-row"></div>
+          </div>
+
+          <div id="renameScopeRow" class="segmented hidden">
+            <label class="seg-opt">
+              <input id="renameScopeBatch" type="radio" name="renameScope" value="batch" checked />
+              <span id="renameScopeBatchLabel">修改整场</span>
+            </label>
+            <label class="seg-opt">
+              <input id="renameScopeSingle" type="radio" name="renameScope" value="single" />
+              <span>只改这一句</span>
+            </label>
+          </div>
+
+          <div class="rename-section">
+            <div id="renameInputTitle" class="rename-sec-title">或输入名字</div>
+            <input id="renameInput" type="text" placeholder="例如：王总、张三" />
+            <div id="detectedNamesRow" class="chips-row"></div>
+          </div>
+
+          <div class="switch-block">
+            <label id="saveVoiceprintLabel" class="switch-line" for="saveVoiceprintChk">
+              <input id="saveVoiceprintChk" type="checkbox" checked />
+              <span class="switch" aria-hidden="true"></span>
+              <span>记住 TA 的声音，下次自动认出</span>
+            </label>
+            <div id="saveVoiceprintHint" class="switch-hint hidden"></div>
+          </div>
+          <div id="renameModalError" class="modal-inline-error hidden"></div>
+          <div class="modal-footer rename-footer">
+            <button id="btnConfirmRenameNext" class="btn btn-ghost hidden" type="button">保存并认下一位 →</button>
+            <button id="btnConfirmRename" class="btn btn-primary" type="button">确认</button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Settings Modal -->
+    <!-- ============ Settings ============ -->
     <div id="settingsModal" class="modal hidden">
-      <div class="modal-card">
-        <div class="modal-head">
-          <h3>⚙️ 转写引擎与大模型设置</h3>
-          <button class="modal-close" data-close="settingsModal" type="button">✕</button>
-        </div>
-        <div class="modal-body form-stack">
-          <div class="form-field">
-            <label for="cfgServerUrl">本地分析引擎地址（推荐免费零配置）</label>
-            <input id="cfgServerUrl" type="text" />
-          </div>
-          <div class="form-field">
-            <label for="cfgEngineMode">语音识别模式</label>
-            <select id="cfgEngineMode">
-              <option value="local">本地 MLX Whisper（零费用 · 隐私不出本机 · 自动声纹分离）</option>
-              <option value="cloud">云端 OpenAI 兼容 ASR API</option>
-            </select>
-          </div>
-          <div class="form-row">
-            <div class="form-field">
-              <label for="cfgMyName">我在逐字稿中的默认称呼</label>
-              <input id="cfgMyName" type="text" />
-            </div>
-            <div class="form-field">
-              <label for="cfgLanguage">识别语言</label>
-              <select id="cfgLanguage">
-                <option value="zh">简体中文 (zh)</option>
-                <option value="auto">自动检测 (auto)</option>
-                <option value="en">英语 (en)</option>
-              </select>
-            </div>
-          </div>
-          <label class="checkbox-line">
-            <input id="cfgLiveTranscribe" type="checkbox" />
-            <span>录制过程中每 12 秒生成实时滚动字幕预览（仅本地引擎在线时生效）</span>
-          </label>
+      <div class="modal-card settings-card">
+        <aside class="settings-nav">
+          <div class="settings-nav-title">设置</div>
+          <button class="settings-tab active" data-tab="general" type="button">通用</button>
+          <button class="settings-tab" data-tab="record" type="button">录音</button>
+          <button class="settings-tab" data-tab="ai" type="button">AI 纪要</button>
+          <button class="settings-tab" data-tab="asr" type="button">语音识别</button>
+          <button class="settings-tab" data-tab="about" type="button">关于</button>
+        </aside>
 
-          <hr class="divider" />
-          <h4>可选：云端大模型分析 API（用于深度提炼总结与待办；不填则自动用本地中文分析器）</h4>
-          <div class="form-field">
-            <label for="cfgLlmBase">LLM API Base URL（OpenAI 兼容，如 DeepSeek / 通义千问）</label>
-            <input id="cfgLlmBase" type="text" placeholder="https://api.deepseek.com/v1" />
-          </div>
-          <div class="form-row">
-            <div class="form-field">
-              <label for="cfgLlmKey">LLM API Key</label>
-              <input id="cfgLlmKey" type="password" placeholder="sk-...（留空使用本地分析器）" />
-            </div>
-            <div class="form-field">
-              <label for="cfgLlmModel">模型名</label>
-              <input id="cfgLlmModel" type="text" placeholder="deepseek-chat" />
-            </div>
+        <div class="settings-main">
+          <div class="modal-head">
+            <h3 id="settingsPaneTitle">通用</h3>
+            <button class="modal-close" data-close="settingsModal" type="button" aria-label="关闭">✕</button>
           </div>
 
-          <hr class="divider" />
-          <h4>可选：云端 ASR 配置（当本地引擎未启动或模式选云端时使用）</h4>
-          <div class="form-field">
-            <label for="cfgAsrBase">ASR API Base URL</label>
-            <input id="cfgAsrBase" type="text" placeholder="https://api.siliconflow.cn/v1" />
-          </div>
-          <div class="form-row">
-            <div class="form-field">
-              <label for="cfgAsrKey">ASR API Key</label>
-              <input id="cfgAsrKey" type="password" placeholder="sk-..." />
+          <div class="settings-body">
+            <!-- General -->
+            <div class="settings-pane active" data-pane="general">
+              <div class="set-group">
+                <div class="set-row">
+                  <div class="set-label">外观<small>跟随系统或固定为深色 / 浅色</small></div>
+                  <div class="segmented" id="themeSegment">
+                    <label class="seg-opt"><input type="radio" name="msTheme" value="system" /><span>跟随系统</span></label>
+                    <label class="seg-opt"><input type="radio" name="msTheme" value="dark" /><span>深色</span></label>
+                    <label class="seg-opt"><input type="radio" name="msTheme" value="light" /><span>浅色</span></label>
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div class="set-label">主题色</div>
+                  <div class="swatches" id="accentSwatches">
+                    <button type="button" class="swatch" data-accent="emerald" title="翡翠"></button>
+                    <button type="button" class="swatch" data-accent="blue" title="海蓝"></button>
+                    <button type="button" class="swatch" data-accent="violet" title="紫罗兰"></button>
+                    <button type="button" class="swatch" data-accent="amber" title="琥珀"></button>
+                    <button type="button" class="swatch" data-accent="rose" title="玫瑰"></button>
+                  </div>
+                </div>
+              </div>
+              <div class="set-group">
+                <div class="set-row">
+                  <label class="set-label" for="cfgMyName">我的称呼<small>逐字稿里你自己的名字</small></label>
+                  <input id="cfgMyName" type="text" class="set-input" />
+                </div>
+                <div class="set-row">
+                  <label class="set-label" for="cfgLanguage">会议语言</label>
+                  <select id="cfgLanguage" class="set-input">
+                    <option value="zh">简体中文</option>
+                    <option value="auto">自动检测</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </div>
             </div>
-            <div class="form-field">
-              <label for="cfgAsrModel">ASR 模型</label>
-              <input id="cfgAsrModel" type="text" placeholder="FunAudioLLM/SenseVoiceSmall" />
+
+            <!-- Recording -->
+            <div class="settings-pane" data-pane="record">
+              <div class="set-group">
+                <label id="autoRecordWrap" class="set-row switch-row hidden">
+                  <div class="set-label">进入腾讯会议自动录音<small>检测到通话开始即自动录，挂断自动结束</small></div>
+                  <input id="autoRecordChk" type="checkbox" />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
+                <label class="set-row switch-row">
+                  <div class="set-label">边录边转<small>开会时实时转文字，散会秒出纪要；低配电脑可关闭</small></div>
+                  <input id="cfgLiveTranscribe" type="checkbox" />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
+                <input id="liveModeChk" type="checkbox" class="hidden" checked />
+              </div>
+              <div class="set-group">
+                <div class="set-row">
+                  <label class="set-label" for="captureMode">录音来源<small>立即生效</small></label>
+                  <select id="captureMode" class="set-input">
+                    <option value="dual">我的麦克风 + 会议声音（推荐）</option>
+                    <option value="system_only">仅会议声音</option>
+                    <option value="mic_only">仅麦克风（线下会议）</option>
+                  </select>
+                </div>
+                <div class="set-row">
+                  <label class="set-label" for="expectedSpeakers">参会人数<small>已知人数可提升发言人区分准确度</small></label>
+                  <select id="expectedSpeakers" class="set-input">
+                    <option value="">自动识别</option>
+                    <option value="1">1 人</option>
+                    <option value="2">2 人</option>
+                    <option value="3">3 人</option>
+                    <option value="4">4 人</option>
+                    <option value="5">5 人</option>
+                    <option value="6">6 人</option>
+                  </select>
+                </div>
+              </div>
+              <div id="guideNote" class="set-tip">点击「开始录音」即可同时录下你的麦克风与会议中所有人的声音，不录屏、无需选择窗口。</div>
+            </div>
+
+            <!-- AI -->
+            <div class="settings-pane" data-pane="ai">
+              <p class="set-desc">接入大模型后，纪要摘要、决议与待办会更精准。不配置时使用内置离线分析。</p>
+              <div id="llmPresetsRow" class="preset-row">
+                <button type="button" class="preset llm-preset-btn" data-base="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+                <button type="button" class="preset llm-preset-btn" data-base="https://dashscope.aliyuncs.com/compatible-mode/v1" data-model="qwen-plus">通义千问</button>
+                <button type="button" class="preset llm-preset-btn" data-base="https://api.moonshot.cn/v1" data-model="moonshot-v1-32k">Kimi</button>
+                <button type="button" class="preset llm-preset-btn" data-base="https://open.bigmodel.cn/api/paas/v4" data-model="glm-4-flash">智谱 GLM</button>
+                <button type="button" class="preset llm-preset-btn" data-base="http://127.0.0.1:11434/v1" data-model="qwen2.5:7b">本地 Ollama</button>
+              </div>
+              <div class="set-group">
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgLlmKey">API Key</label>
+                  <input id="cfgLlmKey" type="password" class="set-input" placeholder="sk-..." />
+                </div>
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgLlmBase">接口地址</label>
+                  <input id="cfgLlmBase" type="text" class="set-input" placeholder="https://api.deepseek.com/v1" />
+                </div>
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgLlmModel">模型</label>
+                  <input id="cfgLlmModel" type="text" class="set-input" placeholder="deepseek-chat" />
+                </div>
+              </div>
+            </div>
+
+            <!-- ASR -->
+            <div class="settings-pane" data-pane="asr">
+              <div class="set-group">
+                <div class="set-row">
+                  <div class="set-label">引擎状态</div>
+                  <div class="set-inline">
+                    <span id="enginePill" class="pill warn">检测中...</span>
+                    <button id="btnRefreshEngine" class="btn btn-ghost btn-xs" type="button">重新检测</button>
+                  </div>
+                </div>
+                <div class="set-row">
+                  <label class="set-label" for="cfgEngineMode">识别方式</label>
+                  <select id="cfgEngineMode" class="set-input">
+                    <option value="local">本机识别（免费 · 隐私不出本机）</option>
+                    <option value="cloud">云端识别（OpenAI 兼容接口）</option>
+                  </select>
+                </div>
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgServerUrl">本机引擎地址</label>
+                  <input id="cfgServerUrl" type="text" class="set-input" />
+                </div>
+              </div>
+              <div class="set-subtitle">云端识别（可选）</div>
+              <div class="set-group">
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgAsrBase">接口地址</label>
+                  <input id="cfgAsrBase" type="text" class="set-input" placeholder="https://api.siliconflow.cn/v1" />
+                </div>
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgAsrKey">API Key</label>
+                  <input id="cfgAsrKey" type="password" class="set-input" placeholder="sk-..." />
+                </div>
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgAsrModel">模型</label>
+                  <input id="cfgAsrModel" type="text" class="set-input" placeholder="FunAudioLLM/SenseVoiceSmall" />
+                </div>
+              </div>
+            </div>
+
+            <!-- About -->
+            <div class="settings-pane" data-pane="about">
+              <div class="about-hero">
+                <div class="brand-mark lg" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3.5"/></svg>
+                </div>
+                <div>
+                  <div class="about-name">会议纪要助手</div>
+                  <div class="about-ver">版本 <span id="cfgAppVersionText">—</span></div>
+                </div>
+                <button id="btnCheckUpdate" class="btn btn-ghost btn-sm hidden" type="button">检查更新</button>
+              </div>
+              <div id="nativeUpdateSettingsBlock" class="set-group hidden">
+                <div class="set-row stacked">
+                  <label class="set-label" for="cfgUpdateFeedUrl">自定义更新源<small>留空使用官方更新源</small></label>
+                  <input id="cfgUpdateFeedUrl" type="text" class="set-input" placeholder="留空即可" />
+                </div>
+              </div>
             </div>
           </div>
 
-          <div class="modal-footer">
-            <button id="btnSaveSettings" class="sm-primary-btn" type="button">保存设置</button>
+          <div class="modal-footer settings-footer">
+            <button id="btnSaveSettings" class="btn btn-primary" type="button">保存</button>
           </div>
         </div>
       </div>

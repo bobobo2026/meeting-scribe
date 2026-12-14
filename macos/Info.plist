@@ -19,9 +19,9 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>__APP_VERSION__</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>__APP_BUILD__</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.2</string>
   <key>NSHighResolutionCapable</key>
@@ -37,6 +37,12 @@
     <key>NSAllowsArbitraryLoadsInWebContent</key>
     <true/>
   </dict>
+  <key>MSStudioURL</key>
+  <string>__STUDIO_URL__</string>
+  <key>MSUpdateFeedURL</key>
+  <string>__UPDATE_FEED_URL__</string>
+  <key>MSUpdateRepo</key>
+  <string>__UPDATE_REPO__</string>
   <key>MSProjectRoot</key>
   <string>__PROJECT_ROOT__</string>
 </dict>

@@ -1,0 +1,18 @@
+[Unit]
+Description=Meeting Scribe Lightweight Cloud Hub (DeepSeek Proxy & API)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/meeting-scribe-cloud
+EnvironmentFile=-/opt/meeting-scribe-cloud/.env
+Environment=MEETING_SCRIBE_RELEASES_DIR=/opt/meeting-scribe-cloud/releases
+Environment=MEETING_SCRIBE_DISABLE_CLOUD_ANALYZE=1
+ExecStart=/opt/meeting-scribe-cloud/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 18765 --workers 1 --no-access-log
+Restart=always
+RestartSec=3
+MemoryLimit=180M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,12 @@ import AppKit
 import Foundation
 
 if CommandLine.arguments.contains("--self-test") {
-    let ok = runAudioSelfTest()
+    let ok = runAudioSelfTest() && runUpdateSelfTest()
+    exit(ok ? 0 : 1)
+}
+
+if CommandLine.arguments.contains("--test-auto-update") {
+    let ok = runAutoUpdateE2E()
     exit(ok ? 0 : 1)
 }
 

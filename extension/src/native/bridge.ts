@@ -2,6 +2,37 @@ import type { CaptureMode } from "../shared/types";
 
 export type TencentMeetingState = "not_running" | "standby" | "in_meeting";
 
+export type NativeUpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "installing"
+  | "error";
+
+export interface NativeUpdateState {
+  phase: NativeUpdatePhase;
+  currentVersion: string;
+  currentBuild: number;
+  latestVersion?: string;
+  notes?: string;
+  downloadProgress: number;
+  message: string;
+  feedUrl: string;
+}
+
+export interface NativeLocalEngineState {
+  runtimeInstalled: boolean;
+  engineRunning: boolean;
+  modelCached: boolean;
+  installing: boolean;
+  percent: number;
+  message: string;
+  error?: string;
+}
+
 export interface NativeStatusResult {
   isRecording: boolean;
   isPaused: boolean;
@@ -11,6 +42,10 @@ export interface NativeStatusResult {
   elapsedSec: number;
   tencentMeetingState: TencentMeetingState;
   autoRecord: boolean;
+  appVersion?: string;
+  appBuild?: number;
+  updateState?: NativeUpdateState;
+  localEngineState?: NativeLocalEngineState;
 }
 
 export interface NativeStopResult {
@@ -53,16 +88,29 @@ export type NativePushEvent =
   | {
       type: "recorder_error";
       message: string;
-    };
+    }
+  | ({
+      type: "update_status";
+    } & NativeUpdateState)
+  | ({
+      type: "local_engine_state";
+    } & NativeLocalEngineState);
 
 declare global {
   interface Window {
     __MEETING_SCRIBE_NATIVE__?: boolean;
+    __MEETING_SCRIBE_PLATFORM__?: "darwin" | "win32";
     webkit?: {
       messageHandlers?: {
         nativeBridge?: {
           postMessage: (message: unknown) => void;
         };
+      };
+    };
+    chrome?: {
+      webview?: {
+        postMessage: (message: unknown) => void;
+        addEventListener?: (type: string, listener: (event: { data: unknown }) => void) => void;
       };
     };
     __onNativeBridgeResponse?: (
@@ -111,22 +159,64 @@ if (typeof window !== "undefined") {
       }
     });
   };
+
+  // Windows WebView2 delivers host->JS messages via chrome.webview message event
+  window.chrome?.webview?.addEventListener?.("message", (evt) => {
+    const raw = evt?.data;
+    let msg: Record<string, unknown> | null = null;
+    if (typeof raw === "string") {
+      try {
+        msg = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+    } else if (raw && typeof raw === "object") {
+      msg = raw as Record<string, unknown>;
+    }
+    if (!msg) return;
+    if (msg.__kind === "bridge_response" && typeof msg.id === "string") {
+      window.__onNativeBridgeResponse?.(
+        msg.id,
+        Boolean(msg.ok),
+        msg.data ?? null,
+        typeof msg.errorMsg === "string" ? msg.errorMsg : undefined
+      );
+    } else if (msg.__kind === "native_event" && msg.event && typeof msg.event === "object") {
+      window.__onNativeEvent?.(msg.event as NativePushEvent);
+    }
+  });
+}
+
+export function getNativePlatform(): "darwin" | "win32" | "web" {
+  if (typeof window === "undefined" || !window.__MEETING_SCRIBE_NATIVE__) {
+    return "web";
+  }
+  if (window.__MEETING_SCRIBE_PLATFORM__ === "win32" || Boolean(window.chrome?.webview?.postMessage)) {
+    return "win32";
+  }
+  if (window.webkit?.messageHandlers?.nativeBridge) {
+    return "darwin";
+  }
+  return "web";
+}
+
+export function isNativeDesktopApp(): boolean {
+  return getNativePlatform() !== "web";
 }
 
 export function isNativeMacApp(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    Boolean(window.__MEETING_SCRIBE_NATIVE__ && window.webkit?.messageHandlers?.nativeBridge)
-  );
+  // Backwards-compatible name used across Studio to detect any native desktop host (macOS or Windows).
+  return isNativeDesktopApp();
 }
 
 export function callNative<T>(
   action: string,
   payload: Record<string, unknown> = {}
 ): Promise<T> {
-  const handler = window.webkit?.messageHandlers?.nativeBridge;
-  if (!handler) {
-    return Promise.reject(new Error("当前不在 macOS 原生应用环境中"));
+  const macHandler = window.webkit?.messageHandlers?.nativeBridge;
+  const winHandler = window.chrome?.webview;
+  if (!macHandler && !winHandler?.postMessage) {
+    return Promise.reject(new Error("当前不在桌面原生应用环境中"));
   }
   seq += 1;
   const id = `nat_${Date.now()}_${seq}`;
@@ -136,7 +226,11 @@ export function callNative<T>(
       reject,
     });
     try {
-      handler.postMessage({ id, action, payload });
+      if (macHandler) {
+        macHandler.postMessage({ id, action, payload });
+      } else {
+        winHandler!.postMessage({ id, action, payload });
+      }
     } catch (err) {
       pendingCalls.delete(id);
       reject(err);
@@ -202,4 +296,20 @@ export function nativeSetProcessingProgress(params: {
   label: string;
 }): Promise<{ ok: boolean }> {
   return callNative<{ ok: boolean }>("setProcessingProgress", params).catch(() => ({ ok: false }));
+}
+
+export function nativeCheckForUpdates(): Promise<NativeUpdateState> {
+  return callNative<NativeUpdateState>("checkForUpdates");
+}
+
+export function nativeInstallUpdate(): Promise<{ started: boolean }> {
+  return callNative<{ started: boolean }>("installUpdate");
+}
+
+export function nativeSetUpdateFeedUrl(feedUrl: string): Promise<NativeUpdateState> {
+  return callNative<NativeUpdateState>("setUpdateFeedUrl", { feedUrl });
+}
+
+export function nativeInstallLocalEngine(includeModelDownload = true): Promise<NativeLocalEngineState> {
+  return callNative<NativeLocalEngineState>("installLocalEngine", { includeModelDownload });
 }
