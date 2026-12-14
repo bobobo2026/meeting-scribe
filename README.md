@@ -25,8 +25,22 @@
     <a href="#3-%E5%88%86%E9%92%9F%E5%BF%AB%E9%80%9F%E4%B8%8A%E6%89%8B">🚀 3 分钟快速上手</a>
     ·
     <a href="#%E5%85%A8%E5%B9%B3%E5%8F%B0%E4%BC%9A%E8%AE%AE%E8%BD%AF%E4%BB%B6%E5%85%BC%E5%AE%B9%E7%9F%A9%E9%98%B5">🖥️ 支持的会议平台</a>
+    ·
+    <a href="https://github.com/bobobo2026/meeting-scribe/discussions"><strong>💬 Discussions 社区交流</strong></a>
   </p>
 </div>
+
+## 真实工作台预览（v0.4.8）
+
+<p align="center">
+  <img src="./docs/assets/studio-workspace.png" alt="Meeting Scribe 工作台主界面：左侧双轨发言人逐字稿与原声回听，右侧结构化 AI 会议摘要、待办与关键决议" width="100%" />
+</p>
+
+> **左轨「我」+ 右轨远端发言人精准区分**：点击逐字稿中任意未命名参会人，可直接**试听 TA 的原声片段**并结合 **192 维 CAM++ 团队声纹相似度**一键实名归档，下次开会跨软件自动认出同事：
+
+<p align="center">
+  <img src="./docs/assets/studio-voiceprint.png" alt="Meeting Scribe 192 维 CAM++ 听声认人弹窗：支持原声片段试听与跨会议团队声纹匹配" width="82%" />
+</p>
 
 ---
 

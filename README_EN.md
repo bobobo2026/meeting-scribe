@@ -25,8 +25,22 @@
     <a href="#3-minute-quick-start">🚀 3-Minute Quick Start</a>
     ·
     <a href="#full-platform-compatibility-matrix">🖥️ Supported Meeting Apps</a>
+    ·
+    <a href="https://github.com/bobobo2026/meeting-scribe/discussions"><strong>💬 Discussions</strong></a>
   </p>
 </div>
+
+## Studio Preview (`v0.4.8`)
+
+<p align="center">
+  <img src="./docs/assets/studio-workspace.png" alt="Meeting Scribe Studio: Dual-track speaker-attributed transcript on the left, structured AI summary, decisions, and action items on the right" width="100%" />
+</p>
+
+> **Physical Left/Right Track Attribution + 192-Dim CAM++ Voiceprint Memory**: Click any unnamed remote speaker to **audition audio clips inline** and match against your local **CAM++ speaker voiceprint library** for automatic recognition in future meetings:
+
+<p align="center">
+  <img src="./docs/assets/studio-voiceprint.png" alt="Meeting Scribe 192-dim CAM++ Speaker Voiceprint Matching Modal with inline audio clip audition" width="82%" />
+</p>
 
 ---
 
