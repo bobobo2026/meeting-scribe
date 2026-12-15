@@ -30,6 +30,15 @@
   </p>
 </div>
 
+> **📥 v0.5.3 一键直链下载（免配置 · 开箱即用）**
+>
+> | 平台形态 | 一键直链下载（点击即下） | 核心说明 |
+> | :--- | :--- | :--- |
+> | **🍎 macOS (Apple Silicon M1–M4)** | **[⬇️ MeetingScribe-v0.5.3-macos-arm64.dmg (20.0 MB)](https://github.com/bobobo2026/meeting-scribe/releases/download/v0.5.3/MeetingScribe-v0.5.3-macos-arm64.dmg)** | 拖入「应用程序」即用 · CoreAudio 免录屏 · 本机 MLX Whisper |
+> | **🪟 Windows 10 / 11 (x64)** | **[⬇️ MeetingScribe-v0.5.3-win-x64.zip (80.5 MB)](https://github.com/bobobo2026/meeting-scribe/releases/download/v0.5.3/MeetingScribe-v0.5.3-win-x64.zip)** | 免安装绿色完整包（解压双击 `MeetingScribe.exe`）· 含全部运行环境 |
+> | **🧩 Chrome / Edge 扩展** | **[⬇️ meeting-scribe-chrome-extension-v0.5.3.zip (104 KB)](https://github.com/bobobo2026/meeting-scribe/releases/download/v0.5.3/meeting-scribe-chrome-extension-v0.5.3.zip)** | Manifest V3 免编译包 · 解压后「加载已解压的扩展程序」 |
+> | **🌐 国内极速官网下载站** | **[🚀 spacebit.cn/meeting-scribe/](https://spacebit.cn/meeting-scribe/)** | 自动识别系统 · 一行终端 / PowerShell 脚本免拦截直装 |
+
 ## 真实工作台预览（v0.5.3）
 
 <p align="center">

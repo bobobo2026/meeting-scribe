@@ -30,6 +30,15 @@
   </p>
 </div>
 
+> **📥 v0.5.3 1-Click Direct Download (Zero Setup · Out of the Box)**
+>
+> | Platform | Direct Download (v0.5.3) | Notes |
+> | :--- | :--- | :--- |
+> | **🍎 macOS (Apple Silicon M1–M4)** | **[⬇️ MeetingScribe-v0.5.3-macos-arm64.dmg (20.0 MB)](https://github.com/bobobo2026/meeting-scribe/releases/download/v0.5.3/MeetingScribe-v0.5.3-macos-arm64.dmg)** | Drag to Applications · CoreAudio Screen-Free · Local MLX Whisper |
+> | **🪟 Windows 10 / 11 (x64)** | **[⬇️ MeetingScribe-v0.5.3-win-x64.zip (80.5 MB)](https://github.com/bobobo2026/meeting-scribe/releases/download/v0.5.3/MeetingScribe-v0.5.3-win-x64.zip)** | Portable All-in-One ZIP (Unzip & run `MeetingScribe.exe`) · Runtime bundled |
+> | **🧩 Chrome / Edge Extension** | **[⬇️ meeting-scribe-chrome-extension-v0.5.3.zip (104 KB)](https://github.com/bobobo2026/meeting-scribe/releases/download/v0.5.3/meeting-scribe-chrome-extension-v0.5.3.zip)** | Prebuilt Manifest V3 ZIP · Load unpacked in `chrome://extensions` |
+> | **🌐 Official Download Portal** | **[🚀 spacebit.cn/meeting-scribe/](https://spacebit.cn/meeting-scribe/)** | Auto OS detection · 1-line terminal / PowerShell installer |
+
 ## Studio Preview (`v0.5.3`)
 
 <p align="center">
