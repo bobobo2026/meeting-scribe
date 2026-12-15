@@ -59,6 +59,7 @@ public sealed class NativeDualRecorder : IDisposable
     private LinearResamplerTo16k? _remoteResampler;
     private Wav16kTrackWriter? _micWriter;
     private Wav16kTrackWriter? _remoteWriter;
+    private DualTrackAudioProcessor? _dualProcessor;
 
     private MMDeviceEnumerator? _deviceEnumerator;
     private AudioDeviceChangeNotifier? _deviceNotifier;
@@ -224,11 +225,14 @@ public sealed class NativeDualRecorder : IDisposable
         if (needHotSwitch)
         {
             WasapiCapture? oldCap;
+            DualTrackAudioProcessor? proc;
             lock (_stateLock)
             {
                 oldCap = _micCapture;
                 _micCapture = null;
+                proc = _dualProcessor;
             }
+            proc?.ResetForDeviceSwitch();
             SafeStopCapture(oldCap);
             var (newCap, newRes) = CreateAndStartMicCapture();
             lock (_stateLock)
@@ -314,6 +318,11 @@ public sealed class NativeDualRecorder : IDisposable
         WasapiLoopbackCapture? sCap = null;
         LinearResamplerTo16k? mRes = null;
         LinearResamplerTo16k? rRes = null;
+        var proc = new DualTrackAudioProcessor(dualMode: mode == "dual");
+        lock (_stateLock)
+        {
+            _dualProcessor = proc;
+        }
 
         try
         {
@@ -407,14 +416,12 @@ public sealed class NativeDualRecorder : IDisposable
         var capture = new WasapiCapture(device);
         var fmt = capture.WaveFormat;
         var resampler = new LinearResamplerTo16k(fmt.SampleRate);
-        var agc = new MicAutoGainProcessor();
         capture.DataAvailable += (_, e) =>
         {
             if (e.BytesRecorded <= 0) return;
             var mono = ExtractMonoFloat(e.Buffer, e.BytesRecorded, fmt);
             if (mono.Length == 0) return;
-            var (boosted, _, _) = agc.Process(mono);
-            var (pcm, level) = resampler.Process(boosted);
+            var (pcm, level) = resampler.Process(mono);
             HandleTrackSamples("mic", pcm, level);
         };
         capture.RecordingStopped += (_, e) =>
@@ -642,6 +649,7 @@ public sealed class NativeDualRecorder : IDisposable
             _remoteResampler = null;
             _micWriter = null;
             _remoteWriter = null;
+            _dualProcessor = null;
             _micLevel = 0;
             _remoteLevel = 0;
             _pauseStartUtc = null;
@@ -677,29 +685,50 @@ public sealed class NativeDualRecorder : IDisposable
         bool active;
         double elapsed;
         Wav16kTrackWriter? writer;
+        DualTrackAudioProcessor? proc;
 
         lock (_stateLock)
         {
             active = _isRecording && !_isPaused;
             elapsed = ActiveElapsedLocked(DateTime.UtcNow);
             writer = source == "mic" ? _micWriter : _remoteWriter;
-            if (active)
+            proc = _dualProcessor;
+        }
+
+        if (!active) return;
+
+        var samplesToWrite = pcm;
+        var meterLevel = level;
+        if (source == "remote")
+        {
+            proc?.PushRemote(pcm);
+        }
+        else if (proc != null && pcm.Length > 0)
+        {
+            var processed = proc.ProcessMic(pcm);
+            samplesToWrite = processed.Pcm;
+            meterLevel = processed.Level;
+        }
+
+        lock (_stateLock)
+        {
+            if (_isRecording && !_isPaused)
             {
                 if (source == "mic")
                 {
-                    _micLevel = level;
+                    _micLevel = meterLevel;
                     _lastMicUpdateUtc = DateTime.UtcNow;
                 }
                 else
                 {
-                    _remoteLevel = level;
+                    _remoteLevel = meterLevel;
                     _lastRemoteUpdateUtc = DateTime.UtcNow;
                 }
             }
         }
 
-        if (!active || writer == null || pcm.Length == 0) return;
-        writer.Append(pcm, activeElapsedSec: elapsed);
+        if (writer == null || samplesToWrite.Length == 0) return;
+        writer.Append(samplesToWrite, activeElapsedSec: elapsed);
     }
 
     private static float[] ExtractMonoFloat(byte[] buffer, int bytesRecorded, WaveFormat fmt)

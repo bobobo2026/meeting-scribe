@@ -6,11 +6,11 @@
     <title>Meeting Scribe（会议纪要助手）· macOS &amp; Windows 免录屏双轨会议录音、本地免费 Whisper 转写与 CAM++ 声纹纪要</title>
     <meta
       name="description"
-      content="免费开源、本地优先的全平台 AI 会议录音与声纹纪要桌面端（macOS CoreAudio 原生 + Windows 10/11 WASAPI 免录屏双轨 + Chrome MV3 扩展）。无需会议主持人权限、无 Bot 进房、戴耳机也能录清全员，支持腾讯会议、飞书、钉钉、Zoom、Google Meet、Teams，内置 Apple Silicon MLX Whisper / Faster-Whisper 免费离线转写与 192 维 CAM++ 声纹认人。"
+      content="免费开源、本地优先的全平台 AI 会议与网课录音纪要桌面端（macOS CoreAudio 原生 + Windows 10/11 WASAPI 免录屏双轨 + Chrome 扩展）。支持腾讯会议、飞书、钉钉、Zoom、Google Meet、Teams，内置 NLMS 双轨智能回声消除、MLX/Faster-Whisper 免费离线转写、192 维 CAM++ 声纹认人及职业专属总结模板（含教师「家长课后反馈」一键生成发微信）。"
     />
     <meta
       name="keywords"
-      content="Meeting Scribe,会议纪要助手,腾讯会议免费转文字,飞书会议免费逐字稿,钉钉会议录音转文字,Zoom local meeting transcription,Google Meet AI notes,Microsoft Teams WASAPI recorder,Apple Silicon MLX Whisper,Faster-Whisper,CAM++ 声纹识别,说话人分离,本地离线语音转文字"
+      content="Meeting Scribe,会议纪要助手,腾讯会议免费转文字,飞书会议免费逐字稿,钉钉会议录音转文字,网课录音自动生成家长反馈,老师课后反馈模板工具,1对1教学课后总结,NLMS 回声消除,Zoom local meeting transcription,Google Meet AI notes,Microsoft Teams WASAPI recorder,Apple Silicon MLX Whisper,Faster-Whisper,CAM++ 声纹识别"
     />
     <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large" />
     <link rel="canonical" href="https://spacebit.cn/meeting-scribe/" />
@@ -43,7 +43,7 @@
             "alternateName": ["Meeting Scribe", "腾讯会议纪要助手"],
             "applicationCategory": "ProductivityApplication",
             "operatingSystem": "macOS 14.2+ (Apple Silicon), Windows 10/11 (x64), Chrome / Edge (Manifest V3)",
-            "softwareVersion": "0.5.1",
+            "softwareVersion": "0.5.3",
             "url": "https://spacebit.cn/meeting-scribe/",
             "downloadUrl": "https://spacebit.cn/meeting-scribe/",
             "installUrl": "https://spacebit.cn/meeting-scribe/",
@@ -51,12 +51,13 @@
             "screenshot": "https://spacebit.cn/meeting-scribe/releases/og-preview.png",
             "codeRepository": "https://github.com/bobobo2026/meeting-scribe",
             "license": "https://opensource.org/licenses/MIT",
-            "description": "开源免费的本地优先 AI 会议录音、逐字稿转写与声纹纪要助手。采用物理双轨纯音频直录（左声道麦克风=我，右声道系统音频=远端参会人），无机器人进房、戴耳机亦可录清全员，支持腾讯会议、飞书会议、钉钉、企业微信、Zoom、Google Meet、Microsoft Teams 及线下会议。",
+            "description": "开源免费的本地优先 AI 会议与网课录音、逐字稿转写与声纹纪要助手。采用物理双轨纯音频直录（左声道麦克风=我，右声道系统音频=远端参会人）与 NLMS 双轨智能回声消除，无机器人进房，支持腾讯会议、飞书会议、钉钉、Zoom、Google Meet、Microsoft Teams、线下课堂及教师「家长课后反馈」等职业定制模板。",
             "featureList": [
-              "macOS CoreAudio & Windows WASAPI 免录屏纯音频双轨直录",
+              "macOS CoreAudio & Windows WASAPI 免录屏纯音频双轨直录 + NLMS 双轨智能回声消除",
               "Apple Silicon MLX Whisper (whisper-large-v3-turbo) 与 Faster-Whisper 免费离线转写",
               "192 维 3D-Speaker CAM++ ONNX 说话人分离与跨会议声纹记忆",
-              "结构化会议摘要、关键决议、待办清单与 Markdown/TXT/SRT/JSON/WAV 多格式导出"
+              "职业身份与可编辑 Prompt 模板（教师「家长课后反馈」、产品决策纪要、销售复盘一键生成发微信）",
+              "结构化会议摘要、关键决议、待办清单与 Markdown/TXT/SRT/JSON/WAV 多格式导出并自动定位文件夹"
             ],
             "offers": {
               "@type": "Offer",
@@ -96,7 +97,23 @@
                 "name": "支持哪些线上会议软件和线下会议场景？",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "天然支持腾讯会议（含通话状态自动感知与自动开录）、飞书会议、钉钉、企业微信、Zoom、Google Meet、Microsoft Teams、Webex、Slack、Discord 等所有桌面或网页会议，并支持仅麦克风模式录制线下会议室讨论或直接导入历史音频文件。"
+                  "text": "天然支持腾讯会议（含通话状态自动感知与自动开录）、飞书会议、钉钉、企业微信、Zoom、Google Meet、Microsoft Teams、Webex、Slack、Discord 等所有桌面或网页会议，并支持仅麦克风模式录制线下会议室或 1 对 1 教学课堂讨论，或直接导入历史音频文件。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "网课或教培老师可以用录音自动生成「家长课后反馈」吗？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "可以。v0.5.3 新增职业身份与可编辑 Prompt 模板；切换「教师 / 教培」后，下课自动生成独立「家长课后反馈」标签页，严格按【课程内容】【上课时间】【学生状态】【课后作业】【其他补充】排版，支持自由改 Prompt 与一键「复制发家长」发微信；同样内置产品需求纪要与销售客户跟进复盘模板。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "不戴耳机直接用电脑外放开会，会把对方声音误识别成「我」吗？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "不会。v0.5.3 搭载 NLMS 双轨智能回声消除、波形互相关双讲检测与底噪校准对数 dB 音量计，外放环境下也能抑制系统音频回声串入麦克风，防止对侧发言被误放大或错误归属给「我」。"
                 }
               }
             ]
@@ -413,16 +430,20 @@
 
       <section class="grid">
         <div class="card">
-          <h3>① 全平台会议免录屏双轨直录</h3>
-          <p>无需手动配置 Python 或 API Key。1 秒进入工作台点「开始录音」，通吃腾讯会议、飞书、钉钉、Zoom、Google Meet、Teams，无弹窗录清「我」与远端所有人。</p>
+          <h3>① 全平台免录屏双轨 + 智能消回声</h3>
+          <p>无需配置 Python 或 API Key。1 秒进入工作台开录腾讯会议、飞书、钉钉、Zoom、Meet、Teams，搭载 NLMS 智能回声消除，外放开会也不把对方错标成「我」。</p>
         </div>
         <div class="card">
           <h3>② 本机免费 Whisper + 192 维 CAM++ 声纹认人</h3>
-          <p>一键启用免费离线语音转写（Mac 用 MLX Whisper Turbo，Windows 用 Faster-Whisper 支持 CUDA GPU 加速），结合 3D-Speaker CAM++ 声纹记忆认一次同事、下次自动实名。</p>
+          <p>一键启用免费离线语音转写（Mac 用 MLX Whisper Turbo，Windows 用 Faster-Whisper 支持 CUDA GPU 加速），结合 3D-Speaker CAM++ 声纹记忆认一次同事或学生、下次自动实名。</p>
         </div>
         <div class="card">
-          <h3>③ 结构化纪要、5 格式导出与热更新</h3>
-          <p>散会即出摘要、关键决议与待办行动项，支持一键复制发微信或导出 .md / .txt / .srt / .json / .wav；客户端与 Chrome 扩展源代码完全 MIT 开源。</p>
+          <h3>③ 职业模板与「教师课后家长反馈」</h3>
+          <p>内置教师/教培（课程内容/上课时间/学生状态/课后作业/其他补充一键生成「复制发家长」）、产品需求纪要、销售复盘模板，Prompt 可自由编辑。</p>
+        </div>
+        <div class="card">
+          <h3>④ 结构化纪要、5 格式导出与自动定位</h3>
+          <p>散会即出摘要、决议与待办清单，一键发微信或导出 .md/.txt/.srt/.json/.wav 并自动在 Finder/资源管理器高亮定位；全部代码 MIT 开源。</p>
         </div>
       </section>
 
@@ -432,8 +453,16 @@
           <p>可以。系统音频与麦克风均在本机物理隔离采集，无需主持人授权，也不会向会议室发送任何录屏提示或 AI 机器人。</p>
         </div>
         <div class="faq-item">
-          <h4>戴耳机或 AirPods 开会能录到对方声音吗？</h4>
-          <p>可以。macOS CoreAudio 与 Windows WASAPI 直接捕获扬声器/耳机输出音频，且支持通话中途插拔耳机不断录。</p>
+          <h4>戴耳机或外放开会能精准分清「我」和对方吗？</h4>
+          <p>可以。macOS CoreAudio HAL 与 Windows WASAPI 物理隔离左右双轨，结合 NLMS 回声消除与双讲检测，戴 AirPods（支持中途插拔）或外放都能精准归属。</p>
+        </div>
+        <div class="faq-item">
+          <h4>网课或教培老师能自动生成「家长课后反馈」吗？</h4>
+          <p>可以。选择「教师 / 教培」身份后，每次课程转写完成会在总结区多出一栏「家长课后反馈」，自动整理课程内容、学生状态与课后作业，一键复制即可发微信。</p>
+        </div>
+        <div class="faq-item">
+          <h4>本地 Whisper 转写和声纹库收费吗？会上传隐私吗？</h4>
+          <p>完全免费且默认全本地运行（0 费用、不限时长），原始录音与 192 维声纹库只留在你自己的电脑里。</p>
         </div>
       </section>
 

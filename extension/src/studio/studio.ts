@@ -83,6 +83,7 @@ import {
   type ExportPlatform,
 } from "../shared/exporters";
 import { computeSpeakerStats, renameSpeakerInSegments } from "../shared/merger";
+import { initProfessionUi, type ProfessionUi } from "./professionUi";
 import { loadDetectedParticipants, loadSettings, saveSettings } from "../shared/storage";
 import {
   classifySafeErrorCode,
@@ -146,6 +147,7 @@ let activeJobId: string | null = null;
 let activeJobPaused = false;
 let auditionCleanup: (() => void) | null = null;
 const processedNativeSessions = new Set<string>();
+let professionUi: ProfessionUi | null = null;
 
 function isUnidentifiedSpeaker(name: string): boolean {
   const s = name.trim();
@@ -1086,6 +1088,7 @@ function clearWorkspaceView(state: "idle" | "recording" | "processing" = "idle")
     $("transcriptList").innerHTML = emptyStateHtml("doc", "还没有逐字稿", "开始录音或导入音频后，这里会显示带发言人的逐字稿");
     $("analysisContent").innerHTML = emptyStateHtml("spark", "还没有纪要");
   }
+  professionUi?.refresh();
 }
 
 function renderMeetingView(meeting: MeetingRecord): void {
@@ -1099,6 +1102,7 @@ function renderMeetingView(meeting: MeetingRecord): void {
   renderSpeakerBar();
   renderTranscript();
   renderAnalysis();
+  professionUi?.refresh();
 }
 
 function updateTencentMeetingUi(state: TencentMeetingState, autoRecord: boolean): void {
@@ -1501,6 +1505,7 @@ async function processAndSaveNativeResult(params: {
     await refreshHistoryBadge();
     hideProcessingProgress();
     renderMeetingView(record);
+    professionUi?.autoGenerateFor(record);
     setStatus(
       useFastFinalize
         ? `⚡ 极速纪要生成完成！共识别 ${record.segments.length} 段发言、${record.speakerStats.length} 位说话人（复用了实时逐字稿，未重跑整场转写）。`
@@ -1554,7 +1559,7 @@ function updateMicDeviceHintUi(): void {
     hint.textContent = "虚拟设备（若无声请切回真实麦克风）";
     hint.className = "mic-device-hint warn";
   } else if (activeMicName) {
-    hint.textContent = "已开启人声自动增益";
+    hint.textContent = "智能回声消除 · 人声增益";
     hint.className = "mic-device-hint";
   } else {
     hint.textContent = "";
@@ -1792,6 +1797,7 @@ async function runProcessingPipeline(params: {
     await refreshHistoryBadge();
     hideProcessingProgress();
     renderMeetingView(record);
+    professionUi?.autoGenerateFor(record);
     setStatus(
       `✅ 分析完成！共识别 ${record.segments.length} 段发言、${record.speakerStats.length} 位说话人，可直接点击右上角导出逐字稿。`,
       "success"
@@ -1963,8 +1969,8 @@ async function startRecording(trigger: "manual" | "quick_banner" = "manual"): Pr
       if (remLv > activeRecordPeakRemote) activeRecordPeakRemote = remLv;
       $("micMeterFill").style.width = `${Math.round(micLv * 100)}%`;
       $("remoteMeterFill").style.width = `${Math.round(remLv * 100)}%`;
-      $("micDbText").textContent = micLv > 0.05 ? "有声" : "安静";
-      $("remoteDbText").textContent = remLv > 0.05 ? "有声" : "安静";
+      $("micDbText").textContent = micLv > 0.08 ? "有声" : "安静";
+      $("remoteDbText").textContent = remLv > 0.06 ? "有声" : "安静";
     },
     onTick: (sec) => {
       $("recTimer").textContent = formatMmSs(sec);
@@ -3186,6 +3192,15 @@ function openSettingsModal(tab?: unknown): void {
       curFeed === "https://spacebit.cn/meeting-scribe/releases/latest.json" ||
       curFeed === "https://spacebit.cn/meeting-scribe/releases/latest-win.json";
     ($("cfgUpdateFeedUrl") as HTMLInputElement).value = isOfficialFeed ? "" : curFeed;
+    if (!latestUpdateState) {
+      void nativeGetStatus()
+        .then((st) => {
+          if (st.updateState) renderNativeUpdateUi(st.updateState);
+        })
+        .catch(() => {
+          // Ignore if host is unavailable
+        });
+    }
   }
   switchSettingsTab(typeof tab === "string" ? tab : "general");
   syncAppearanceControls();
@@ -3779,6 +3794,20 @@ async function initStudio(): Promise<void> {
     }
   };
 
+  try {
+    professionUi = await initProfessionUi({
+      getMeeting: () => currentMeeting,
+      getSettings: () => settings,
+      persistMeeting: (meeting) => persistCurrentMeeting(meeting),
+      setStatus,
+      copyText: copyTextToClipboard,
+      saveTextExport,
+      isBusyRecording: () => isRecording || isProcessingNativeStop,
+    });
+  } catch (err) {
+    console.warn("[profession] init failed", err);
+  }
+
   $("btnDlMd").addEventListener("click", () => {
     if (!currentMeeting) return;
     telemetry.track("export_clicked", { format: "md" });
@@ -4035,7 +4064,7 @@ async function initStudio(): Promise<void> {
           if (evt.remoteLevel > activeRecordPeakRemote) activeRecordPeakRemote = evt.remoteLevel;
           $("micMeterFill").style.width = `${Math.round(evt.micLevel * 100)}%`;
           $("remoteMeterFill").style.width = `${Math.round(evt.remoteLevel * 100)}%`;
-          $("micDbText").textContent = evt.micLevel > 0.06 ? "有声" : "安静";
+          $("micDbText").textContent = evt.micLevel > 0.08 ? "有声" : "安静";
           $("remoteDbText").textContent = evt.remoteLevel > 0.06 ? "有声" : "安静";
           evaluateLowMicAlert(evt.elapsedSec, evt.micLevel, evt.isPaused);
         } else {

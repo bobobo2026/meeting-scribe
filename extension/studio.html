@@ -36,6 +36,22 @@
         </div>
 
         <nav class="topbar-actions">
+          <div class="prof-anchor">
+            <button id="btnProfession" class="prof-chip" type="button" title="选择职业与专属总结模板" aria-haspopup="dialog">
+              <span id="profChipIcon" class="prof-chip-icon" aria-hidden="true"></span>
+              <span id="profChipLabel" class="prof-chip-label">通用办公</span>
+              <svg class="prof-chip-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+            </button>
+            <div id="professionCoachmark" class="coachmark hidden" role="status" aria-live="polite">
+              <div class="coachmark-title">新 · 选择你的职业</div>
+              <div class="coachmark-desc">老师下课后可一键生成发给家长的课后反馈，模板随心改。</div>
+              <div class="coachmark-actions">
+                <button id="btnCoachmarkDismiss" class="btn btn-ghost btn-xs" type="button">暂不需要</button>
+                <button id="btnCoachmarkOpen" class="btn btn-primary btn-xs" type="button">去选择</button>
+              </div>
+            </div>
+          </div>
+          <span class="topbar-sep" aria-hidden="true"></span>
           <button id="btnHistory" class="icon-btn" type="button" title="历史会议">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3.5 2"/></svg>
             <span>历史</span>
@@ -282,10 +298,23 @@
         <section class="panel analysis-panel">
           <div class="panel-head">
             <div class="panel-title-wrap">
-              <h2>会议纪要</h2>
+              <h2 id="analysisTitle">会议纪要</h2>
+              <div id="summaryTabs" class="summary-tabs hidden" role="tablist" aria-label="总结类型">
+                <span id="summaryTabsGlider" class="summary-tabs-glider" aria-hidden="true"></span>
+                <button id="tabMinutes" class="summary-tab active" type="button" role="tab" aria-selected="true" aria-controls="analysisContent" data-pane="minutes">会议纪要</button>
+                <button id="tabCustom" class="summary-tab" type="button" role="tab" aria-selected="false" aria-controls="customSummaryPane" data-pane="custom">
+                  <span id="tabCustomIcon" class="summary-tab-icon" aria-hidden="true"></span>
+                  <span id="tabCustomLabel" class="summary-tab-label">专属总结</span>
+                  <span id="tabCustomDot" class="summary-tab-dot hidden" aria-label="有新内容"></span>
+                </button>
+              </div>
               <span id="analysisProviderBadge" class="badge subtle">等待生成</span>
             </div>
             <div class="panel-tools">
+              <button id="btnCopyCustom" class="btn btn-primary btn-sm hidden" type="button" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></svg>
+                <span id="btnCopyCustomLabel">复制总结</span>
+              </button>
               <button id="btnCopyWechat" class="btn btn-primary btn-sm" type="button" disabled>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></svg>
                 复制纪要
@@ -295,6 +324,14 @@
                   <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
                 </summary>
                 <div class="menu-pop">
+                  <div id="customMenuGroup" class="menu-group hidden">
+                    <div id="customMenuLabel" class="menu-label">专属总结</div>
+                    <button id="btnDlCustomMd" class="menu-item" type="button" disabled>导出专属总结 (.md)</button>
+                    <button id="btnDlCustomTxt" class="menu-item" type="button" disabled>导出专属总结 (.txt)</button>
+                    <button id="btnRegenCustom" class="menu-item" type="button" disabled>重新生成专属总结</button>
+                    <button id="btnEditTemplateMenu" class="menu-item" type="button">调整总结模板…</button>
+                    <div class="menu-sep"></div>
+                  </div>
                   <div class="menu-label">导出</div>
                   <button id="btnDlMd" class="menu-item" type="button" disabled>完整纪要 (.md)</button>
                   <button id="btnDlTxt" class="menu-item" type="button" disabled>纯文本逐字稿 (.txt)</button>
@@ -308,7 +345,9 @@
             </div>
           </div>
 
-          <div id="analysisContent" class="analysis-content"></div>
+          <div id="analysisContent" class="analysis-content" role="tabpanel" aria-labelledby="tabMinutes"></div>
+
+          <div id="customSummaryPane" class="custom-pane hidden" role="tabpanel" aria-labelledby="tabCustom"></div>
 
           <div id="meetingFeedbackBar" class="feedback-bar hidden" aria-label="本次效果反馈">
             <div class="feedback-row">
@@ -456,6 +495,17 @@
           <div class="settings-body">
             <!-- General -->
             <div class="settings-pane active" data-pane="general">
+              <div class="set-group">
+                <div class="set-row">
+                  <div class="set-label">职业与专属总结<small id="settingsProfessionHint">选择职业后，总结区会多一栏为你定制的总结</small></div>
+                  <button id="btnOpenProfessionFromSettings" class="btn btn-ghost btn-sm prof-settings-btn" type="button">
+                    <span id="settingsProfessionIcon" class="prof-chip-icon" aria-hidden="true"></span>
+                    <span id="settingsProfessionValue">通用办公</span>
+                    <span class="prof-settings-sep" aria-hidden="true">·</span>
+                    <span>管理</span>
+                  </button>
+                </div>
+              </div>
               <div class="set-group">
                 <div class="set-row">
                   <div class="set-label">外观<small>跟随系统或固定为深色 / 浅色</small></div>
@@ -621,13 +671,11 @@
                 <button id="btnCheckUpdate" class="btn btn-ghost btn-sm hidden" type="button">检查更新</button>
               </div>
               <div id="nativeUpdateSettingsBlock" class="set-group hidden">
-                <div class="set-row">
+                <label class="set-row switch-row" for="cfgAutoUpdateEnabled">
                   <div class="set-label">自动静默更新<small>每 2 小时自动检测并在后台静默下载，完成后仅提醒确认重启</small></div>
-                  <label class="switch">
-                    <input id="cfgAutoUpdateEnabled" type="checkbox" />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
+                  <input id="cfgAutoUpdateEnabled" type="checkbox" />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
                 <div class="set-row stacked">
                   <label class="set-label" for="cfgUpdateFeedUrl">自定义更新源<small>留空使用官方更新源</small></label>
                   <input id="cfgUpdateFeedUrl" type="text" class="set-input" placeholder="留空即可" />
@@ -639,6 +687,71 @@
           <div class="modal-footer settings-footer">
             <button id="btnSaveSettings" class="btn btn-primary" type="button">保存</button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ Profession & custom summary templates ============ -->
+    <div id="professionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="professionModalTitle">
+      <div class="modal-card prof-card">
+        <div class="modal-head prof-head">
+          <div class="prof-head-text">
+            <h3 id="professionModalTitle">职业与专属总结</h3>
+            <p class="prof-sub">选好职业后，每次录音结束都会多一份为你定制的总结，和标准会议纪要并排放在总结区。</p>
+          </div>
+          <button class="modal-close" data-close="professionModal" type="button" aria-label="关闭">✕</button>
+        </div>
+
+        <div class="modal-body prof-body">
+          <section class="prof-section" aria-labelledby="profStep1">
+            <div id="profStep1" class="prof-step"><span class="prof-step-num">1</span>我的职业</div>
+            <div id="professionGrid" class="prof-grid" role="radiogroup" aria-label="选择职业"></div>
+            <div id="profCustomLabelRow" class="prof-custom-label hidden">
+              <label for="profCustomLabelInput">职业名称</label>
+              <input id="profCustomLabelInput" type="text" maxlength="12" placeholder="例如：律师、医生、咨询顾问" />
+            </div>
+          </section>
+
+          <section class="prof-section" aria-labelledby="profStep2">
+            <div class="prof-step-row">
+              <div id="profStep2" class="prof-step"><span class="prof-step-num">2</span>专属总结模板</div>
+              <label class="switch-line prof-enable" for="profEnabledChk">
+                <span>在总结区显示</span>
+                <input id="profEnabledChk" type="checkbox" />
+                <span class="switch" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div id="profTemplateArea" class="prof-template-area">
+              <div id="profTemplateTabs" class="tpl-tabs" role="tablist" aria-label="模板列表"></div>
+              <div class="tpl-editor">
+                <div class="tpl-name-row">
+                  <input id="tplNameInput" class="tpl-name-input" type="text" maxlength="24" placeholder="模板名称" aria-label="模板名称" />
+                  <span id="tplModifiedBadge" class="tpl-badge hidden">已修改</span>
+                </div>
+                <div id="tplSections" class="tpl-sections"></div>
+                <textarea id="tplPromptInput" class="tpl-prompt" spellcheck="false" maxlength="4000" aria-label="模板内容"></textarea>
+                <div class="tpl-foot">
+                  <span class="tpl-hint">像跟助手说话一样写下想要的板块、语气和字数即可，用【】标出小标题效果最好。</span>
+                  <span id="tplCharCount" class="tpl-count">0 / 4000</span>
+                </div>
+                <div class="tpl-actions">
+                  <button id="btnTplReset" class="btn btn-ghost btn-xs" type="button">恢复默认模板</button>
+                  <button id="btnTplDelete" class="btn btn-ghost btn-xs danger-ghost hidden" type="button">删除此模板</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="prof-footer">
+          <label class="switch-line prof-auto" for="profAutoGenChk">
+            <input id="profAutoGenChk" type="checkbox" checked />
+            <span class="switch" aria-hidden="true"></span>
+            <span>录音结束后自动生成</span>
+          </label>
+          <span id="profSavedHint" class="prof-saved" aria-live="polite"></span>
+          <button id="btnProfessionDone" class="btn btn-primary" type="button">完成</button>
         </div>
       </div>
     </div>

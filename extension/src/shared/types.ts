@@ -41,6 +41,22 @@ export interface MeetingAnalysis {
   keywords: string[];
 }
 
+/**
+ * A profession-specific summary generated from a user-editable prompt template
+ * (e.g. 教师 →「家长课后反馈」). Stored alongside — never replacing — the
+ * standard `analysis` minutes, keyed by template id.
+ */
+export interface CustomSummary {
+  templateId: string;
+  templateName: string;
+  professionId: string;
+  content: string;
+  provider: string;
+  createdAt: string;
+  updatedAt: string;
+  edited?: boolean;
+}
+
 export interface MeetingRecord {
   id: string;
   title: string;
@@ -61,6 +77,7 @@ export interface MeetingRecord {
   audioUrl?: string;
   nativeSessionId?: string;
   diarizerModel?: string;
+  customSummaries?: Record<string, CustomSummary>;
   telemetryMeta?: {
     engine?: string;
     diarizerModel?: string;

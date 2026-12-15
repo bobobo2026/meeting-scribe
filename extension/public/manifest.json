@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Meeting Scribe - 全平台会议纪要与声纹转写助手",
-  "version": "0.5.1",
+  "version": "0.5.3",
   "description": "支持腾讯会议、飞书、钉钉、Zoom、Google Meet、Teams 及线下会议的双轨物理隔离录音、本地免费 MLX Whisper 转写、声纹分离认人与多格式逐字稿导出。",
   "icons": {
     "16": "icons/icon-16.png",

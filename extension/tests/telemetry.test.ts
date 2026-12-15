@@ -101,4 +101,21 @@ describe("privacy-first telemetry client", () => {
     expect(classifySafeErrorCode(new Error("请求超时 timeout"))).toBe("timeout");
     expect(classifySafeErrorCode(new Error("云端返回 HTTP 502"))).toBe("http_502");
   });
+
+  it("profession events only carry the preset id and success flag (never prompts or summaries)", () => {
+    expect(
+      sanitizeTelemetryProps("custom_summary_generated", {
+        profession: "teacher",
+        success: true,
+        prompt: "请根据这节课的录音…",
+        templatePrompt: "【课程内容】",
+        templateName: "家长课后反馈",
+        content: "小明家长您好",
+        customLabel: "律师",
+      })
+    ).toEqual({ profession: "teacher", success: true });
+    expect(sanitizeTelemetryProps("profession_selected", { profession: "sales", note: "x" })).toEqual({
+      profession: "sales",
+    });
+  });
 });

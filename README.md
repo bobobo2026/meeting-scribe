@@ -8,7 +8,7 @@
     <strong>简体中文</strong> | <a href="./README_EN.md">English</a>
   </p>
   <p>
-    <a href="https://github.com/bobobo2026/meeting-scribe/releases/latest"><img src="https://img.shields.io/badge/Release-v0.5.1-059669?style=flat-square&logo=github" alt="Release v0.5.1" /></a>
+    <a href="https://github.com/bobobo2026/meeting-scribe/releases/latest"><img src="https://img.shields.io/badge/Release-v0.5.3-059669?style=flat-square&logo=github" alt="Release v0.5.3" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square" alt="License MIT" /></a>
     <img src="https://img.shields.io/badge/macOS%20Native-14.2%2B%20CoreAudio-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.2+ CoreAudio" />
     <img src="https://img.shields.io/badge/Windows%2010%2F11-x64%20WASAPI%20Native-0284c7?style=flat-square&logo=windows&logoColor=white" alt="Windows WASAPI Native" />
@@ -18,7 +18,7 @@
     <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First%20%C2%B7%20Bot--Free-16a34a?style=flat-square" alt="100% Local-First Bot-Free" />
   </p>
   <p>
-    <a href="https://spacebit.cn/meeting-scribe/"><strong>🌐 官方双端极速下载站 (Mac &amp; Windows v0.5.1)</strong></a>
+    <a href="https://spacebit.cn/meeting-scribe/"><strong>🌐 官方双端极速下载站 (Mac &amp; Windows v0.5.3)</strong></a>
     ·
     <a href="https://github.com/bobobo2026/meeting-scribe/releases/latest"><strong>⬇️ GitHub Releases 下载与校验</strong></a>
     ·
@@ -30,7 +30,7 @@
   </p>
 </div>
 
-## 真实工作台预览（v0.5.1）
+## 真实工作台预览（v0.5.3）
 
 <p align="center">
   <img src="./docs/assets/studio-workspace.png" alt="Meeting Scribe 工作台主界面：左侧双轨发言人逐字稿与原声回听，右侧结构化 AI 会议摘要、待办与关键决议" width="100%" />
@@ -40,6 +40,12 @@
 
 <p align="center">
   <img src="./docs/assets/studio-voiceprint.png" alt="Meeting Scribe 192 维 CAM++ 听声认人弹窗：支持原声片段试听与跨会议团队声纹匹配" width="82%" />
+</p>
+
+> **职业身份与「教师课后家长反馈」专属总结（`v0.5.3+` 新增）**：右上角可选 **教师 / 产品研发 / 销售 / 通用 / 自定义职业** 并自由改写 Prompt 模板；开启「教师 / 教培」后，网课或 1 对 1 辅导散会自动多出一栏 **「家长课后反馈」**（按【课程内容】【上课时间】【学生状态】【课后作业】【其他补充】规范生成，一键**「复制发家长」**发微信）：
+
+<p align="center">
+  <img src="./docs/assets/studio-teacher-feedback.png" alt="Meeting Scribe 教师职业模式与家长课后反馈专属总结标签页：含课程内容、上课时间、学生状态、课后作业、其他补充与一键复制发家长按钮" width="96%" />
 </p>
 
 ---
@@ -52,22 +58,22 @@
 - **会议机器人（Bot）进房尴尬**：很多 SaaS 纪要工具会派一个「AI 机器人」加入通话列表，既打扰沟通也暴露录制意图。
 - **敏感会议上传云端合规风险**：产品架构、商务报价、内部复盘不希望原始会议音频离开自己的电脑。
 
-**Meeting Scribe（`v0.5.1`）** 采用**纯音频物理双轨隔离**架构，不侵入任何会议软件、不向会议室拉入任何 Bot，提供 **macOS 原生桌面端 + Windows 10/11 WASAPI 原生桌面端 + Chrome MV3 扩展**三种形态，本机运行免费 Whisper 与 **192 维 CAM++ 声纹识别**，实现**0 费用、不限时长、可离线、能实名认人**的会议纪要体验。
+**Meeting Scribe（`v0.5.3`）** 采用**纯音频物理双轨隔离**架构，不侵入任何会议软件、不向会议室拉入任何 Bot，提供 **macOS 原生桌面端 + Windows 10/11 WASAPI 原生桌面端 + Chrome MV3 扩展**三种形态，本机运行免费 Whisper 与 **192 维 CAM++ 声纹识别**，实现**0 费用、不限时长、可离线、能实名认人、能按职业生成专属总结**的会议与教学纪要体验。
 
-### ✨ `v0.5.1` 关键体验升级
-- **🎙️ P0 低电平麦克风防丢声根治**：macOS 改用 CoreAudio HAL 直采，Mac / Windows 双端内置人声自适应 AGC（最高 +23 dB 软限幅）、对数 dB 灵敏音量计与高信噪比自适应 Whisper VAD；录音区实时显示当前麦克风并支持**一键热切换、插拔耳机自动重绑与静音异常提醒**（重转历史低音量录音亦可找回发言）。
-- **📂 导出反馈与自动定位文件**：导出 `.md` / `.txt` / `.srt` / `.json` / 录音后弹出清晰确认提示，并在 Finder / Windows 资源管理器中自动高亮定位目标文件。
-- **🔄 定时热更新与透明隐私反馈**：支持 2 小时自动更新检查、可选静默更新与一键重启生效；内建可随时关闭的 Privacy-First 匿名体验遥测（仅统计功能耗时与版本，绝不上报任何语音、文字、姓名或本机路径）与会后 👍/👎 一键反馈。
+### ✨ `v0.5.3` 关键体验升级
+- **🔇 双轨智能回声消除（NLMS + 波形互相关双讲检测）**：外放开会或扬声器串音不再触发误放大或错标为「我」，配合底噪校准对数 dB 音量计与开启即触发的静默热更新检测，音质与更新体验更稳。
+- **🎓 职业身份与「教师课后家长反馈」自定义模板**：内置 **教师 / 教培（家长课后反馈、阶段学习小结）**、**产品 / 研发（需求与决策纪要）**、**销售（客户跟进复盘）**、**通用** 与 **自定义职业**；总结区新增独立 **「专属总结」** 标签页与 **「复制发家长」** 快捷按钮，Prompt 模板完全可编辑、可新建、可还原默认。
+- **🎙️ P0 低电平防丢声、导出定位与隐私反馈**：macOS CoreAudio HAL + 双端自适应人声 AGC（+23 dB 软限幅）+ 实时麦克风热切换；导出 `.md/.txt/.srt/.json`/录音后自动在 Finder / 资源管理器高亮定位；内置可随时关闭的 Privacy-First 匿名体验反馈与会后 👍/👎 评分条。
 
 ---
 
-## 三大形态一键开录（v0.5.1）
+## 三大形态一键开录（v0.5.3）
 
 | 形态 | 适用平台 | 核心采集与体验亮点 | 安装方式 |
 | :--- | :--- | :--- | :--- |
 | **🍎 macOS 原生桌面端** | Apple Silicon (M1–M4) · macOS 14.2+ | **CoreAudio 纯系统音频 Tap 直录**：零录屏弹窗、不录画面、戴 AirPods/耳机热插拔不断录、菜单栏常驻、一键热更新 | `curl -fsSL https://spacebit.cn/meeting-scribe/install.sh \| bash` 或下载 `.dmg` |
 | **🪟 Windows 原生桌面端** | Windows 10 / 11 (x64) · .NET 8 + WebView2 | **WASAPI Loopback + Mic 原生双轨直录**：免装 Python/手动环境、零共享屏幕弹窗、系统托盘常驻、NVIDIA GPU 自动启用 `faster-whisper` 加速 | `irm https://spacebit.cn/meeting-scribe/install.ps1 \| iex` 或下载 `.zip` |
-| **🧩 Chrome / Edge 扩展** | macOS / Windows / Linux 通用 | **Manifest V3 浏览器工作台**：左声道麦克风 + 右声道系统/网页标签页音频双轨隔离，支持离线导入音视频转写与声纹管理 | 下载 `meeting-scribe-chrome-extension-v0.5.1.zip` 解压即用 |
+| **🧩 Chrome / Edge 扩展** | macOS / Windows / Linux 通用 | **Manifest V3 浏览器工作台**：左声道麦克风 + 右声道系统/网页标签页音频双轨隔离，支持离线导入音视频转写与声纹管理 | 下载 `meeting-scribe-chrome-extension-v0.5.3.zip` 解压即用 |
 
 ---
 
@@ -129,25 +135,25 @@ flowchart LR
 
 ### 方式一：直接下载 Mac / Windows 原生桌面版（零配置推荐）
 
-访问官方下载页 **[https://spacebit.cn/meeting-scribe/](https://spacebit.cn/meeting-scribe/)** 或前往 **[GitHub Releases v0.5.1](https://github.com/bobobo2026/meeting-scribe/releases/latest)**：
+访问官方下载页 **[https://spacebit.cn/meeting-scribe/](https://spacebit.cn/meeting-scribe/)** 或前往 **[GitHub Releases v0.5.3](https://github.com/bobobo2026/meeting-scribe/releases/latest)**：
 
 - **macOS（Apple Silicon M1/M2/M3/M4，macOS 14.2+）**：
   ```bash
   curl -fsSL https://spacebit.cn/meeting-scribe/install.sh | bash
   ```
-  或下载 `MeetingScribe-v0.5.1-macos-arm64.dmg` 拖入「应用程序」即可（应用内首次可一键安装本机免费 Whisper 与 CAM++ 模型）。
+  或下载 `MeetingScribe-v0.5.3-macos-arm64.dmg` 拖入「应用程序」即可（应用内首次可一键安装本机免费 Whisper 与 CAM++ 模型）。
 
 - **Windows 10 / 11（64 位）**：
   ```powershell
   irm https://spacebit.cn/meeting-scribe/install.ps1 | iex
   ```
-  或下载 `MeetingScribe-v0.5.1-win-x64.zip` 解压后运行 `MeetingScribe.exe`（基于 WASAPI 原生直录，免装 Python，应用内可一键部署离线 Whisper 与声纹环境）。
+  或下载 `MeetingScribe-v0.5.3-win-x64.zip` 解压后运行 `MeetingScribe.exe`（基于 WASAPI 原生直录，免装 Python，应用内可一键部署离线 Whisper 与声纹环境）。
 
 ---
 
 ### 方式二：零编译试用 Chrome / Edge 扩展
 
-1. 从 [GitHub Releases](https://github.com/bobobo2026/meeting-scribe/releases/latest) 下载 **`meeting-scribe-chrome-extension-v0.5.1.zip`** 并解压（文件夹根目录直接包含 `manifest.json`）。
+1. 从 [GitHub Releases](https://github.com/bobobo2026/meeting-scribe/releases/latest) 下载 **`meeting-scribe-chrome-extension-v0.5.3.zip`** 并解压（文件夹根目录直接包含 `manifest.json`）。
 2. 在 Chrome / Edge 打开 `chrome://extensions/`，开启右上角 **「开发者模式」**。
 3. 点击 **「加载已解压的扩展程序」** 选择解压目录。
 4. 配合本地引擎（Mac/Win/Linux 均可在源码目录运行 `./scripts/start-server.sh` 启动 `127.0.0.1:8765`）或在扩展右上角 `⚙️ 设置` 填入任意 OpenAI 兼容云端 ASR 与大模型 Key 即可使用。

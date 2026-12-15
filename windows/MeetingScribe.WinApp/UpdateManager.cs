@@ -121,12 +121,24 @@ public sealed class UpdateManager
 
     public void SetAutoUpdateEnabled(bool enabled)
     {
-        lock (_lock) _autoUpdateEnabled = enabled;
+        string currentPhase;
+        lock (_lock)
+        {
+            _autoUpdateEnabled = enabled;
+            currentPhase = _phase;
+        }
         SavePrefKey("autoUpdateEnabled", enabled);
         OnStateChange?.Invoke(CurrentSnapshot());
         if (enabled)
         {
-            ResumeDeferredAutoStageIfNeeded();
+            if (currentPhase == "available")
+            {
+                ResumeDeferredAutoStageIfNeeded();
+            }
+            else if (currentPhase == "idle" || currentPhase == "up_to_date" || currentPhase == "error")
+            {
+                _ = CheckForUpdatesAsync(userInitiated: false);
+            }
         }
     }
 

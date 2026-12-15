@@ -158,7 +158,12 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         UserDefaults.standard.set(enabled, forKey: Self.autoUpdateDefaultsKey)
         notifyStateChange()
         if enabled {
-            resumeDeferredAutoStageIfNeeded()
+            if phase == .available {
+                resumeDeferredAutoStageIfNeeded()
+            } else if phase == .idle || phase == .upToDate || phase == .error {
+                // Trigger an immediate silent background check so any waiting release starts staging right away
+                checkForUpdates(userInitiated: false)
+            }
         }
     }
 

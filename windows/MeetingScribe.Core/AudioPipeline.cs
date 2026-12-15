@@ -161,12 +161,12 @@ public static class AudioMeterMath
 {
     public static float RmsToMeterLevel(float rms)
     {
-        if (rms <= 0.001f)
+        if (rms <= 0.0025f)
         {
-            return rms <= 0.0005f ? 0f : (rms - 0.0005f) / 0.0005f * 0.05f;
+            return 0f;
         }
         var db = 20.0f * MathF.Log10(MathF.Max(rms, 1e-6f));
-        var norm = (db + 56.0f) / 48.0f;
+        var norm = (db + 48.0f) / 42.0f;
         return Math.Clamp(norm, 0f, 1f);
     }
 }
@@ -264,6 +264,559 @@ public sealed class MicAutoGainProcessor
             }
         }
         return (output, rawPeak, gain);
+    }
+}
+
+/// <summary>
+/// Real-time 16 kHz dual-track acoustic echo canceller (NLMS + waveform/envelope DTD + residual echo gate)
+/// paired with echo-aware AGC and a noise-floor-calibrated perceptual VU meter.
+/// Mirrors macOS DualTrackAudioProcessor identically so Windows loudspeaker meetings never amplify echo.
+/// </summary>
+public sealed class DualTrackAudioProcessor
+{
+    private readonly object _lock = new();
+    private readonly bool _dualMode;
+    private const int FrameLen = 160;      // 10 ms at 16 kHz
+    private const int RemBufLen = 6400;    // 400 ms reference lookback
+    private const int MicHistLen = 1024;   // 64 ms waveform xcorr window
+    private const int EnvLen = 200;        // 2.0 s of 10 ms envelopes
+    private const int NlmsLen = 128;       // 8 ms adaptive FIR around fine lag
+
+    private readonly float[] _remBuf = new float[RemBufLen];
+    private readonly float[] _micHist = new float[MicHistLen];
+    private readonly float[] _remEnv = new float[EnvLen];
+    private readonly float[] _micEnv = new float[EnvLen];
+    private readonly float[] _nlmsW = new float[NlmsLen];
+    private readonly List<float> _remPending = new();
+    private readonly List<float> _micPending = new();
+
+    private int _envCount;
+    private int _frameIdx;
+
+    private bool _echoCoupled;
+    private bool _leakInitialized;
+    private int _estLagSamples = 640;
+    private float _estLeakRatio = 0.08f;
+    private float _lastWaveCorr;
+    private int _consecutiveWaveHits;
+    private int _couplingHits;
+    private int _echoHoldFrames;
+
+    private float _gateGain = 1.0f;
+    private float _agcGain = 1.0f;
+    private float _noiseFloor = 0.001f;
+    private bool _floorInit;
+    private float _lastVu;
+
+    public DualTrackAudioProcessor(bool dualMode)
+    {
+        _dualMode = dualMode;
+    }
+
+    public void ResetForDeviceSwitch()
+    {
+        lock (_lock)
+        {
+            Array.Clear(_nlmsW, 0, _nlmsW.Length);
+            _echoCoupled = false;
+            _leakInitialized = false;
+            _consecutiveWaveHits = 0;
+            _couplingHits = 0;
+            _echoHoldFrames = 0;
+            _lastWaveCorr = 0;
+            _gateGain = 1.0f;
+            _agcGain = 1.0f;
+            _floorInit = false;
+            _micPending.Clear();
+        }
+    }
+
+    public void PushRemote(ReadOnlySpan<short> pcm)
+    {
+        if (!_dualMode || pcm.IsEmpty) return;
+        lock (_lock)
+        {
+            const float scale = 1.0f / 32768.0f;
+            for (var i = 0; i < pcm.Length; i++)
+            {
+                _remPending.Add(pcm[i] * scale);
+            }
+
+            var offset = 0;
+            while (_remPending.Count - offset >= FrameLen)
+            {
+                Array.Copy(_remBuf, FrameLen, _remBuf, 0, RemBufLen - FrameLen);
+                double sumSq = 0;
+                for (var i = 0; i < FrameLen; i++)
+                {
+                    var v = _remPending[offset + i];
+                    _remBuf[RemBufLen - FrameLen + i] = v;
+                    sumSq += (double)v * v;
+                }
+                var rms = (float)Math.Sqrt(sumSq / FrameLen);
+                Array.Copy(_remEnv, 1, _remEnv, 0, EnvLen - 1);
+                _remEnv[EnvLen - 1] = rms;
+                offset += FrameLen;
+            }
+            if (offset > 0)
+            {
+                _remPending.RemoveRange(0, offset);
+            }
+        }
+    }
+
+    public (short[] Pcm, float Level) ProcessMic(ReadOnlySpan<short> pcm)
+    {
+        if (pcm.IsEmpty) return (Array.Empty<short>(), 0f);
+        lock (_lock)
+        {
+            const float scale = 1.0f / 32768.0f;
+            for (var i = 0; i < pcm.Length; i++)
+            {
+                _micPending.Add(pcm[i] * scale);
+            }
+
+            var outPcm = new List<short>(pcm.Length);
+            var maxVu = 0f;
+            var processedAny = false;
+            var offset = 0;
+            var frame = new float[FrameLen];
+
+            while (_micPending.Count - offset >= FrameLen)
+            {
+                for (var i = 0; i < FrameLen; i++) frame[i] = _micPending[offset + i];
+                offset += FrameLen;
+                var (outFrame, vu) = ProcessMicFrameLocked(frame);
+                processedAny = true;
+                if (vu > maxVu) maxVu = vu;
+                for (var i = 0; i < outFrame.Length; i++)
+                {
+                    var c = Math.Clamp(outFrame[i], -1.0f, 1.0f);
+                    outPcm.Add((short)(c * 32767.0f));
+                }
+            }
+            if (offset > 0)
+            {
+                _micPending.RemoveRange(0, offset);
+            }
+            if (processedAny)
+            {
+                _lastVu = maxVu;
+            }
+            return (outPcm.ToArray(), _lastVu);
+        }
+    }
+
+    private (float Corr, int Lag) FastWaveXcorrLocked(int lagMin, int lagMax, int step)
+    {
+        const int subCount = MicHistLen / 2;
+        float mMean = 0;
+        for (var i = 0; i < subCount; i++) mMean += _micHist[i * 2];
+        mMean /= subCount;
+
+        var mZero = new float[subCount];
+        float mNormSq = 0;
+        for (var i = 0; i < subCount; i++)
+        {
+            var v = _micHist[i * 2] - mMean;
+            mZero[i] = v;
+            mNormSq += v * v;
+        }
+        var mNorm = MathF.Sqrt(mNormSq);
+        if (mNorm < 1e-6f) return (0f, _estLagSamples);
+
+        float bestC = 0;
+        var bestLag = _estLagSamples;
+        var lo = Math.Max(0, lagMin);
+        var hi = Math.Min(RemBufLen - MicHistLen, lagMax);
+        for (var lag = lo; lag <= hi; lag += step)
+        {
+            var start = RemBufLen - lag - MicHistLen;
+            float rMean = 0;
+            for (var i = 0; i < subCount; i++) rMean += _remBuf[start + i * 2];
+            rMean /= subCount;
+
+            float dot = 0;
+            float rNormSq = 0;
+            for (var i = 0; i < subCount; i++)
+            {
+                var rv = _remBuf[start + i * 2] - rMean;
+                dot += mZero[i] * rv;
+                rNormSq += rv * rv;
+            }
+            var rNorm = MathF.Sqrt(rNormSq);
+            if (rNorm >= 1e-5f)
+            {
+                var c = MathF.Abs(dot) / (mNorm * rNorm + 1e-12f);
+                if (c > bestC)
+                {
+                    bestC = c;
+                    bestLag = lag;
+                }
+            }
+        }
+        return (bestC, bestLag);
+    }
+
+    private void UpdateEnvelopeModelLocked()
+    {
+        var cnt = Math.Min(_envCount, EnvLen);
+        if (cnt < 40) return;
+        var baseIdx = EnvLen - cnt;
+
+        float bestC = 0;
+        var bestLagF = _estLagSamples / FrameLen;
+        var evaluatedAnyLag = false;
+        for (var lf = 0; lf <= 21; lf++)
+        {
+            var nPairs = cnt - lf;
+            if (nPairs < 30) continue;
+            float sumA = 0, sumB = 0;
+            var activeN = 0;
+            for (var i = 0; i < nPairs; i++)
+            {
+                var a = _remEnv[baseIdx + i];
+                if (a > 0.008f)
+                {
+                    sumA += a;
+                    sumB += _micEnv[baseIdx + i + lf];
+                    activeN++;
+                }
+            }
+            if (activeN < 15) continue;
+            evaluatedAnyLag = true;
+            var meanA = sumA / activeN;
+            var meanB = sumB / activeN;
+            float cov = 0, varA = 0, varB = 0;
+            for (var i = 0; i < nPairs; i++)
+            {
+                var a = _remEnv[baseIdx + i];
+                if (a > 0.008f)
+                {
+                    var da = a - meanA;
+                    var db = _micEnv[baseIdx + i + lf] - meanB;
+                    cov += da * db;
+                    varA += da * da;
+                    varB += db * db;
+                }
+            }
+            if (varA > 1e-12f && varB > 1e-12f)
+            {
+                var c = cov / MathF.Sqrt(varA * varB);
+                if (c > bestC)
+                {
+                    bestC = c;
+                    bestLagF = lf;
+                }
+            }
+        }
+
+        if (bestC >= 0.40f)
+        {
+            _echoCoupled = true;
+            _couplingHits = Math.Min(10, _couplingHits + 2);
+            var ratios = new List<float>();
+            var nPairs = cnt - bestLagF;
+            for (var i = 0; i < nPairs; i++)
+            {
+                var a = _remEnv[baseIdx + i];
+                if (a > 0.012f)
+                {
+                    ratios.Add(_micEnv[baseIdx + i + bestLagF] / MathF.Max(a, 1e-5f));
+                }
+            }
+            if (ratios.Count >= 12)
+            {
+                ratios.Sort();
+                var med = Math.Clamp(ratios[ratios.Count / 2], 0.003f, 1.2f);
+                _estLeakRatio = _leakInitialized ? (_estLeakRatio * 0.65f + med * 0.35f) : med;
+                _leakInitialized = true;
+            }
+        }
+        else if (evaluatedAnyLag && bestC < 0.18f && _lastWaveCorr < 0.25f)
+        {
+            _couplingHits = Math.Max(0, _couplingHits - 1);
+            if (_couplingHits == 0) _echoCoupled = false;
+        }
+    }
+
+    private (float[] Out, float Vu) ProcessMicFrameLocked(float[] frame)
+    {
+        _frameIdx++;
+        _envCount++;
+
+        Array.Copy(_micHist, FrameLen, _micHist, 0, MicHistLen - FrameLen);
+        Array.Copy(frame, 0, _micHist, MicHistLen - FrameLen, FrameLen);
+
+        double rawSumSq = 0;
+        for (var i = 0; i < FrameLen; i++) rawSumSq += (double)frame[i] * frame[i];
+        var rawRms = (float)Math.Sqrt(rawSumSq / FrameLen);
+
+        Array.Copy(_micEnv, 1, _micEnv, 0, EnvLen - 1);
+        _micEnv[EnvLen - 1] = rawRms;
+
+        float remRecentPeak = 0;
+        if (_dualMode)
+        {
+            for (var i = EnvLen - 26; i < EnvLen; i++)
+            {
+                if (_remEnv[i] > remRecentPeak) remRecentPeak = _remEnv[i];
+            }
+        }
+        var remActive = _dualMode && remRecentPeak > 0.008f;
+
+        if (_dualMode && _frameIdx % 20 == 0)
+        {
+            UpdateEnvelopeModelLocked();
+        }
+
+        if (_dualMode)
+        {
+            var xcorrPeriod = (_frameIdx < 100 || !_echoCoupled || _lastWaveCorr < 0.32f) ? 2 : 4;
+            if (remActive && rawRms > 0.0003f && (_frameIdx % xcorrPeriod == 0))
+            {
+                float c;
+                int lag;
+                if (_echoCoupled && _lastWaveCorr >= 0.32f)
+                {
+                    (c, lag) = FastWaveXcorrLocked(Math.Max(0, _estLagSamples - 160), Math.Min(3520, _estLagSamples + 160), 4);
+                    if (c < 0.30f)
+                    {
+                        var coarse = FastWaveXcorrLocked(0, 3520, 16);
+                        if (coarse.Corr > c)
+                        {
+                            (c, lag) = FastWaveXcorrLocked(Math.Max(0, coarse.Lag - 24), Math.Min(3520, coarse.Lag + 24), 2);
+                        }
+                    }
+                }
+                else
+                {
+                    var coarse = FastWaveXcorrLocked(0, 3520, 16);
+                    (c, lag) = FastWaveXcorrLocked(Math.Max(0, coarse.Lag - 24), Math.Min(3520, coarse.Lag + 24), 2);
+                }
+
+                _lastWaveCorr = c;
+                if (c >= 0.38f || (_echoCoupled && c >= 0.30f))
+                {
+                    _consecutiveWaveHits++;
+                    if (Math.Abs(lag - _estLagSamples) > 48) Array.Clear(_nlmsW, 0, _nlmsW.Length);
+                    _estLagSamples = lag;
+                    if (_consecutiveWaveHits >= 2 || c >= 0.45f)
+                    {
+                        _echoCoupled = true;
+                        _couplingHits = Math.Min(10, _couplingHits + 2);
+                    }
+                    var lf = Math.Clamp(lag / FrameLen, 0, EnvLen - 1);
+                    var rAtLag = _remEnv[EnvLen - 1 - lf];
+                    if (rAtLag > 0.008f)
+                    {
+                        var instRatio = Math.Clamp(rawRms / rAtLag, 0.003f, 1.2f);
+                        _estLeakRatio = _leakInitialized ? (_estLeakRatio * 0.72f + instRatio * 0.28f) : instRatio;
+                        _leakInitialized = true;
+                    }
+                }
+                else
+                {
+                    _consecutiveWaveHits = 0;
+                }
+            }
+            else if (!remActive)
+            {
+                _lastWaveCorr *= 0.85f;
+                _consecutiveWaveHits = 0;
+            }
+        }
+
+        var lagF = Math.Clamp(_estLagSamples / FrameLen, 0, EnvLen - 1);
+        var tLo = Math.Max(0, lagF - 2);
+        var tHi = Math.Min(EnvLen - 1, lagF + 18);
+        float remTailRms = 0;
+        if (_dualMode && tHi >= tLo)
+        {
+            for (var off = tLo; off <= tHi; off++)
+            {
+                var v = _remEnv[EnvLen - 1 - off];
+                if (v > remTailRms) remTailRms = v;
+            }
+        }
+        var expectedEcho = remTailRms * _estLeakRatio;
+
+        var isPureEcho = false;
+        var isDoubleTalk = false;
+        if (_dualMode)
+        {
+            if (remActive)
+            {
+                var strongWaveMatch = (_lastWaveCorr >= 0.42f) || (_echoCoupled && _lastWaveCorr >= 0.28f);
+                if (strongWaveMatch)
+                {
+                    if (_echoCoupled && rawRms > MathF.Max(0.035f, expectedEcho * 3.0f) && _lastWaveCorr < 0.48f)
+                    {
+                        isDoubleTalk = true;
+                    }
+                    else
+                    {
+                        isPureEcho = true;
+                        _echoHoldFrames = 15;
+                    }
+                }
+                else if (_echoCoupled && rawRms <= MathF.Max(0.0025f, expectedEcho * 2.3f))
+                {
+                    isPureEcho = true;
+                    _echoHoldFrames = Math.Max(_echoHoldFrames, 12);
+                }
+                else if (_echoCoupled && rawRms > MathF.Max(0.015f, expectedEcho * 2.3f))
+                {
+                    isDoubleTalk = true;
+                    _echoHoldFrames = 0;
+                }
+            }
+            else if (_echoHoldFrames > 0)
+            {
+                _echoHoldFrames--;
+                if (_echoCoupled && rawRms <= MathF.Max(0.003f, expectedEcho * 2.1f))
+                {
+                    isPureEcho = true;
+                }
+            }
+        }
+
+        var cleaned = new float[FrameLen];
+        Array.Copy(frame, cleaned, FrameLen);
+        if (_dualMode && _echoCoupled && remActive)
+        {
+            const int half = NlmsLen / 2;
+            var adapt = isPureEcho && !isDoubleTalk;
+            const float mu = 0.25f;
+            for (var i = 0; i < FrameLen; i++)
+            {
+                var refEnd = RemBufLen - FrameLen + i - _estLagSamples + half;
+                var refStart = refEnd - NlmsLen;
+                if (refStart >= 0 && refEnd <= RemBufLen)
+                {
+                    float yHat = 0;
+                    float normSq = 1e-4f;
+                    for (var k = 0; k < NlmsLen; k++)
+                    {
+                        var xk = _remBuf[refStart + k];
+                        yHat += _nlmsW[k] * xk;
+                        normSq += xk * xk;
+                    }
+                    var err = frame[i] - yHat;
+                    cleaned[i] = err;
+                    if (adapt)
+                    {
+                        var step = (mu * err) / normSq;
+                        for (var k = 0; k < NlmsLen; k++)
+                        {
+                            _nlmsW[k] += step * _remBuf[refStart + k];
+                        }
+                    }
+                }
+            }
+        }
+
+        var targetGate = isPureEcho ? 0.015f : 1.0f;
+        var gateAlpha = targetGate < _gateGain ? 0.78f : 0.30f;
+        _gateGain = _gateGain * (1.0f - gateAlpha) + targetGate * gateAlpha;
+        if (_gateGain < 0.995f)
+        {
+            for (var i = 0; i < FrameLen; i++) cleaned[i] *= _gateGain;
+        }
+
+        double cSumSq = 0;
+        float cPeak = 0;
+        for (var i = 0; i < FrameLen; i++)
+        {
+            var v = cleaned[i];
+            cSumSq += (double)v * v;
+            var a = MathF.Abs(v);
+            if (a > cPeak) cPeak = a;
+        }
+        var cRms = (float)Math.Sqrt(cSumSq / FrameLen);
+
+        if (!remActive && !isPureEcho && _echoHoldFrames == 0)
+        {
+            if (!_floorInit)
+            {
+                _floorInit = true;
+                _noiseFloor = Math.Clamp(cRms, 0.00005f, 0.012f);
+            }
+            else if (cRms < _noiseFloor)
+            {
+                _noiseFloor = _noiseFloor * 0.85f + cRms * 0.15f;
+            }
+            else if (cRms < _noiseFloor * 2.5f)
+            {
+                _noiseFloor = _noiseFloor * 0.96f + cRms * 0.04f;
+            }
+            else
+            {
+                _noiseFloor = _noiseFloor * 0.998f + cRms * 0.002f;
+            }
+            _noiseFloor = Math.Clamp(_noiseFloor, 0.00005f, 0.012f);
+
+            var speechGate = MathF.Max(0.0008f, _noiseFloor * 3.0f);
+            var maxSafeGain = Math.Clamp(0.022f / MathF.Max(_noiseFloor, 0.0001f), 1.0f, 12.0f);
+            if (cRms >= speechGate)
+            {
+                var desByRms = 0.095f / MathF.Max(cRms, 1e-5f);
+                var desByPeak = 0.82f / MathF.Max(cPeak, 1e-5f);
+                var desired = Math.Clamp(MathF.Min(desByRms, desByPeak), 1.0f, maxSafeGain);
+                _agcGain = desired < _agcGain
+                    ? _agcGain * 0.45f + desired * 0.55f
+                    : _agcGain * 0.78f + desired * 0.22f;
+            }
+            else
+            {
+                _agcGain = 1.0f + (_agcGain - 1.0f) * 0.99f;
+                if (_agcGain < 1.01f) _agcGain = 1.0f;
+            }
+        }
+        else
+        {
+            var decay = isPureEcho ? 0.60f : 0.78f;
+            _agcGain = 1.0f + (_agcGain - 1.0f) * decay;
+            if (_agcGain < 1.01f) _agcGain = 1.0f;
+        }
+
+        var output = cleaned;
+        if (_agcGain > 1.02f)
+        {
+            output = new float[FrameLen];
+            for (var i = 0; i < FrameLen; i++)
+            {
+                var v = cleaned[i] * _agcGain;
+                if (v > 0.88f) output[i] = 0.88f + 0.12f * MathF.Tanh((v - 0.88f) / 0.12f);
+                else if (v < -0.88f) output[i] = -0.88f + 0.12f * MathF.Tanh((v + 0.88f) / 0.12f);
+                else output[i] = v;
+            }
+        }
+
+        double outSumSq = 0;
+        for (var i = 0; i < FrameLen; i++) outSumSq += (double)output[i] * output[i];
+        var outRms = (float)Math.Sqrt(outSumSq / FrameLen);
+
+        float vu;
+        if (isPureEcho || _gateGain < 0.25f)
+        {
+            vu = 0f;
+        }
+        else
+        {
+            var effFloor = MathF.Max(0.0022f, _noiseFloor * _agcGain * 1.45f);
+            var excess = MathF.Sqrt(MathF.Max(0f, outRms * outRms - effFloor * effFloor));
+            if (excess <= 0.0025f)
+            {
+                vu = 0f;
+            }
+            else
+            {
+                var db = 20.0f * MathF.Log10(MathF.Max(excess, 1e-6f));
+                vu = Math.Clamp((db + 44.0f) / 38.0f, 0f, 1f);
+            }
+        }
+        return (output, vu);
     }
 }
 

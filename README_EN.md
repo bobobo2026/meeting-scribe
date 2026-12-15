@@ -8,7 +8,7 @@
     <a href="./README.md">简体中文</a> | <strong>English</strong>
   </p>
   <p>
-    <a href="https://github.com/bobobo2026/meeting-scribe/releases/latest"><img src="https://img.shields.io/badge/Release-v0.5.1-059669?style=flat-square&logo=github" alt="Release v0.5.1" /></a>
+    <a href="https://github.com/bobobo2026/meeting-scribe/releases/latest"><img src="https://img.shields.io/badge/Release-v0.5.3-059669?style=flat-square&logo=github" alt="Release v0.5.3" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square" alt="License MIT" /></a>
     <img src="https://img.shields.io/badge/macOS%20Native-14.2%2B%20CoreAudio-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.2+ CoreAudio" />
     <img src="https://img.shields.io/badge/Windows%2010%2F11-x64%20WASAPI%20Native-0284c7?style=flat-square&logo=windows&logoColor=white" alt="Windows WASAPI Native" />
@@ -18,7 +18,7 @@
     <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First%20%C2%B7%20Bot--Free-16a34a?style=flat-square" alt="100% Local-First Bot-Free" />
   </p>
   <p>
-    <a href="https://spacebit.cn/meeting-scribe/"><strong>🌐 Official Mac &amp; Windows Download Portal (v0.5.1)</strong></a>
+    <a href="https://spacebit.cn/meeting-scribe/"><strong>🌐 Official Mac &amp; Windows Download Portal (v0.5.3)</strong></a>
     ·
     <a href="https://github.com/bobobo2026/meeting-scribe/releases/latest"><strong>⬇️ GitHub Releases &amp; Checksums</strong></a>
     ·
@@ -30,7 +30,7 @@
   </p>
 </div>
 
-## Studio Preview (`v0.5.1`)
+## Studio Preview (`v0.5.3`)
 
 <p align="center">
   <img src="./docs/assets/studio-workspace.png" alt="Meeting Scribe Studio: Dual-track speaker-attributed transcript on the left, structured AI summary, decisions, and action items on the right" width="100%" />
@@ -40,6 +40,12 @@
 
 <p align="center">
   <img src="./docs/assets/studio-voiceprint.png" alt="Meeting Scribe 192-dim CAM++ Speaker Voiceprint Matching Modal with inline audio clip audition" width="82%" />
+</p>
+
+> **Role-Specific Custom Summary Tab (`v0.5.3+` — Teacher Post-Class Parent Feedback Showcase)**: Pick a profession preset (**Teacher / Product / Sales / General / Custom**) and edit prompts freely. In **Teacher** mode, each recorded lesson unlocks a dedicated **「家长课后反馈」** tab (Course Content, Class Time, Student Status, Homework, Notes) with 1-click **「复制发家长」** WeChat copy:
+
+<p align="center">
+  <img src="./docs/assets/studio-teacher-feedback.png" alt="Meeting Scribe Teacher role mode showing the dedicated post-class parent feedback summary tab with 5 structured sections and 1-click copy" width="96%" />
 </p>
 
 ---
@@ -52,22 +58,22 @@ Whether your team meets on **Zoom, Google Meet, Microsoft Teams, Webex**, or **T
 - **Awkward meeting bots**: SaaS tools inject an "AI Notetaker Bot" into the participant roster, disrupting client calls.
 - **Cloud privacy concerns**: Product roadmaps, legal discussions, and customer calls should never leave your computer unless you choose to.
 
-**Meeting Scribe (`v0.5.1`)** uses **physical dual-track audio isolation** at the OS or browser level—requiring **zero meeting app plugins and zero bots**. Choose between the **macOS Native App**, **Windows 10/11 WASAPI Native App**, or **Chrome MV3 Extension**, powered locally by **MLX Whisper** / **Faster-Whisper** and **192-dimensional 3D-Speaker CAM++ voiceprints**.
+**Meeting Scribe (`v0.5.3`)** uses **physical dual-track audio isolation** at the OS or browser level—requiring **zero meeting app plugins and zero bots**. Choose between the **macOS Native App**, **Windows 10/11 WASAPI Native App**, or **Chrome MV3 Extension**, powered locally by **MLX Whisper** / **Faster-Whisper**, **192-dimensional 3D-Speaker CAM++ voiceprints**, and **role-editable custom summary prompts**.
 
-### ✨ What's New in `v0.5.1`
-- **🎙️ Low-Level Mic Anti-Drop Engine**: Direct CoreAudio HAL capture on macOS plus cross-platform adaptive voice AGC (+23 dB soft limiter), logarithmic dB metering, high-SNR adaptive Whisper VAD, live mic display with **1-click hot-swap**, and abnormal mute/virtual-device alerts.
-- **📂 Export Toast & Folder Reveal**: Instant confirmation toast and automatic file highlighting in macOS Finder / Windows Explorer after exporting `.md`, `.txt`, `.srt`, `.json`, or audio.
-- **🔄 Smart Auto-Updates & Privacy-First Telemetry**: 2-hour background update check with optional silent updates & 1-click restart, paired with transparent opt-out anonymous telemetry (zero audio, transcript, names, keys, or paths) and a post-meeting 👍/👎 feedback bar.
+### ✨ What's New in `v0.5.3`
+- **🔇 Smart Dual-Track Acoustic Echo Cancellation (NLMS + Double-Talk Detection)**: Adaptive NLMS filtering and waveform cross-correlation prevent loudspeaker bleed on speakerphone calls from ever triggering mic AGC over-amplification or misattribution to `"Me"`, paired with noise-floor-calibrated dB meters and immediate silent update checks on toggle.
+- **🎓 Role-Specific Editable Prompts & Teacher Parent-Feedback Summary**: Built-in presets for **Teacher / Tutoring** (post-class parent feedback + stage summary), **Product / Engineering** (requirements & decisions), **Sales** (client follow-up), **General**, and **Custom Role**—adding a dedicated **Custom Summary** tab next to standard minutes with 1-click WeChat copy and full prompt customization.
+- **🎙️ Low-Level Mic Anti-Drop Engine, Export Reveal & Privacy-First Telemetry**: CoreAudio HAL + cross-platform adaptive AGC (+23 dB soft limiter), Finder/Explorer reveal toast after exporting, and opt-out anonymous telemetry (zero audio, transcript, names, or paths) with post-call 👍/👎 feedback.
 
 ---
 
-## Three Delivery Forms (`v0.5.1`)
+## Three Delivery Forms (`v0.5.3`)
 
 | Form | Target OS | Key Capture & Experience Advantages | Install |
 | :--- | :--- | :--- | :--- |
 | **🍎 macOS Native App** | Apple Silicon (M1–M4) · macOS 14.2+ | **CoreAudio Pure-Audio Tap**: zero screen-picker dialog, zero video capture, AirPods/headphone hot-swap resilient, menu bar controls, in-app hot updates | `curl -fsSL https://spacebit.cn/meeting-scribe/install.sh \| bash` or `.dmg` |
 | **🪟 Windows Native App** | Windows 10 / 11 (x64) · .NET 8 + WebView2 | **WASAPI Loopback + Mic Dual-Track**: zero screen-share popup, no manual Python install, system tray resident, NVIDIA CUDA acceleration with `faster-whisper` | `irm https://spacebit.cn/meeting-scribe/install.ps1 \| iex` or `.zip` |
-| **🧩 Chrome / Edge Extension** | macOS / Windows / Linux | **Manifest V3 Studio**: mic left-track + system/tab right-track, crash-safe IndexedDB checkpoints, audio/video file import | Load unpacked `meeting-scribe-chrome-extension-v0.5.1.zip` |
+| **🧩 Chrome / Edge Extension** | macOS / Windows / Linux | **Manifest V3 Studio**: mic left-track + system/tab right-track, crash-safe IndexedDB checkpoints, audio/video file import | Load unpacked `meeting-scribe-chrome-extension-v0.5.3.zip` |
 
 ---
 
@@ -125,23 +131,23 @@ flowchart LR
 
 ### Option A: Native Desktop Apps (Mac & Windows Zero-Setup)
 
-Visit **[https://spacebit.cn/meeting-scribe/](https://spacebit.cn/meeting-scribe/)** or **[GitHub Releases v0.5.1](https://github.com/bobobo2026/meeting-scribe/releases/latest)**:
+Visit **[https://spacebit.cn/meeting-scribe/](https://spacebit.cn/meeting-scribe/)** or **[GitHub Releases v0.5.3](https://github.com/bobobo2026/meeting-scribe/releases/latest)**:
 
 - **macOS (Apple Silicon M1–M4, macOS 14.2+)**:
   ```bash
   curl -fsSL https://spacebit.cn/meeting-scribe/install.sh | bash
   ```
-  Or download `MeetingScribe-v0.5.1-macos-arm64.dmg` and drag to `Applications`.
+  Or download `MeetingScribe-v0.5.3-macos-arm64.dmg` and drag to `Applications`.
 
 - **Windows 10 / 11 (x64)**:
   ```powershell
   irm https://spacebit.cn/meeting-scribe/install.ps1 | iex
   ```
-  Or download `MeetingScribe-v0.5.1-win-x64.zip`, extract, and launch `MeetingScribe.exe`.
+  Or download `MeetingScribe-v0.5.3-win-x64.zip`, extract, and launch `MeetingScribe.exe`.
 
 ### Option B: Zero-Build Chrome / Edge Extension
 
-1. Download **`meeting-scribe-chrome-extension-v0.5.1.zip`** from [GitHub Releases](https://github.com/bobobo2026/meeting-scribe/releases/latest) and extract it (`manifest.json` is at the root).
+1. Download **`meeting-scribe-chrome-extension-v0.5.3.zip`** from [GitHub Releases](https://github.com/bobobo2026/meeting-scribe/releases/latest) and extract it (`manifest.json` is at the root).
 2. Open `chrome://extensions/`, enable **Developer mode**, and click **Load unpacked**.
 3. Pair with the local server (`./scripts/start-server.sh`) or enter any OpenAI-compatible ASR & LLM API in `⚙️ Settings`.
 

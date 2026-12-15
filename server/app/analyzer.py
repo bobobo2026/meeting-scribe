@@ -729,3 +729,276 @@ async def analyze_meeting(
                 print(f"[analyzer] Cloud hub analysis unavailable, using local heuristic: {exc}", flush=True)
 
     return _analyze_heuristic(title=title, segments=segments, duration=duration)
+
+
+# ==================== Profession template (custom) summary ====================
+
+CUSTOM_SUMMARY_MAX_PROMPT_CHARS = 4000
+CUSTOM_SUMMARY_MAX_NAME_CHARS = 40
+CUSTOM_SUMMARY_MAX_SEGMENTS = 4000
+CUSTOM_SUMMARY_SINGLE_PASS_CHARS = 22000
+CUSTOM_SUMMARY_MAX_TRANSCRIPT_CHARS = 120000
+CUSTOM_SUMMARY_MAX_OUTPUT_TOKENS = 1800
+
+# Keep in sync with extension/src/shared/customSummary.ts (CUSTOM_SUMMARY_SYSTEM_PROMPT)
+CUSTOM_SUMMARY_SYSTEM_PROMPT = """你是一位细致、可靠的中文写作助手。用户会提供一段录音的逐字稿，以及一份“总结模板要求”。请严格按照模板要求的板块、顺序、语气与字数，基于逐字稿写出总结。
+
+必须遵守：
+1. 只输出总结正文本身，不要任何开场白、解释或结束语，不要输出 JSON 或代码块。
+2. 输出为适合直接粘贴到微信的纯文本：板块标题使用【】，列表使用“1. ”或“- ”，不要使用 #、**、> 等 Markdown 符号。
+3. 逐字稿中没有的信息绝不编造；模板要求但缺失的信息，按模板说明留空或写“____（待补充）”。
+4. 逐字稿由语音识别生成，可能有同音错别字，请结合上下文理解并在总结中使用正确的用词。"""
+
+_CUSTOM_MAP_SYSTEM_PROMPT = (
+    "你是中文录音整理助手。请把用户给出的这一段逐字稿提炼成详尽的要点笔记（纯文本、分条列出），"
+    "保留人名、时间、数字、任务、结论等关键事实，不要编造，不要写开场白。"
+)
+
+
+class CustomSummaryError(Exception):
+    """Raised when no LLM route can produce a custom summary (callers map it to HTTP 503)."""
+
+
+def _clean_custom_output(raw: str) -> str:
+    text = str(raw or "").replace("\r\n", "\n").strip()
+    text = re.sub(r"^```[a-zA-Z]*\s*\n?", "", text)
+    text = re.sub(r"\n?```\s*$", "", text)
+    lines: list[str] = []
+    for line in text.split("\n"):
+        cur = line.rstrip()
+        md = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*$", cur)
+        if md:
+            inner = md.group(1).replace("**", "").strip().strip("【】")
+            cur = f"【{inner}】"
+        cur = re.sub(r"\*\*(.+?)\*\*", r"\1", cur)
+        lines.append(cur)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _custom_transcript_lines(segments: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    total = 0
+    for s in segments:
+        text = str(s.get("text", "")).strip()
+        if not text:
+            continue
+        line = f"[{_format_mmss(float(s.get('start', 0.0) or 0.0))}] {s.get('speaker') or '发言人'}: {text}"
+        if total + len(line) + 1 > CUSTOM_SUMMARY_MAX_TRANSCRIPT_CHARS:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return lines
+
+
+def build_custom_summary_user_prompt(
+    *,
+    title: str,
+    recorded_at: str,
+    duration: float,
+    template_name: str,
+    template_prompt: str,
+    transcript: str,
+) -> str:
+    """Mirror of buildCustomSummaryUserPrompt() in extension/src/shared/customSummary.ts."""
+    meta = [f"标题：{title or '未命名录音'}"]
+    if recorded_at:
+        meta.append(f"录音开始时间：{recorded_at}")
+    if duration and duration > 0:
+        meta.append(f"录音时长：约 {max(1, round(duration / 60))} 分钟")
+    return "\n".join(
+        [
+            f"【总结模板：{template_name or '自定义总结'}】",
+            template_prompt.strip(),
+            "",
+            "【录音信息】",
+            *meta,
+            "",
+            "【逐字稿】",
+            transcript,
+        ]
+    )
+
+
+async def _call_chat_text(
+    *,
+    api_base: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.4,
+    max_tokens: int = CUSTOM_SUMMARY_MAX_OUTPUT_TOKENS,
+    timeout: float = 120.0,
+) -> str:
+    url = api_base.rstrip("/") + "/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(url, headers=headers, json=body)
+        resp.raise_for_status()
+        data = resp.json()
+    return str(data["choices"][0]["message"]["content"] or "")
+
+
+async def _custom_summary_with_llm(
+    *,
+    title: str,
+    segments: list[dict[str, Any]],
+    duration: float,
+    recorded_at: str,
+    template_name: str,
+    template_prompt: str,
+    api_base: str,
+    api_key: str,
+    model: str,
+) -> str:
+    lines = _custom_transcript_lines(segments)
+    transcript = "\n".join(lines)
+    if len(transcript) > CUSTOM_SUMMARY_SINGLE_PASS_CHARS:
+        # Long recordings: condense each chunk into factual notes first, then apply the template once.
+        chunks = _chunk_transcript_lines(lines, max_chars=16000)
+        sem = asyncio.Semaphore(2)
+
+        async def _map(idx: int, chunk: str) -> str:
+            async with sem:
+                return await _call_chat_text(
+                    api_base=api_base,
+                    api_key=api_key,
+                    model=model,
+                    system_prompt=_CUSTOM_MAP_SYSTEM_PROMPT,
+                    user_prompt=f"录音「{title}」第 {idx + 1}/{len(chunks)} 段逐字稿：\n{chunk}",
+                    temperature=0.2,
+                    max_tokens=1200,
+                )
+
+        notes = await asyncio.gather(*[_map(i, c) for i, c in enumerate(chunks)])
+        transcript = "（录音较长，以下为按时间顺序整理的分段要点笔记）\n" + "\n\n".join(
+            f"第 {i + 1} 段：\n{n.strip()}" for i, n in enumerate(notes)
+        )
+    raw = await _call_chat_text(
+        api_base=api_base,
+        api_key=api_key,
+        model=model,
+        system_prompt=CUSTOM_SUMMARY_SYSTEM_PROMPT,
+        user_prompt=build_custom_summary_user_prompt(
+            title=title,
+            recorded_at=recorded_at,
+            duration=duration,
+            template_name=template_name,
+            template_prompt=template_prompt,
+            transcript=transcript,
+        ),
+    )
+    return _clean_custom_output(raw)
+
+
+def validate_custom_summary_input(
+    template_prompt: str, segments: list[dict[str, Any]], template_name: str = ""
+) -> str | None:
+    """Return a user-facing error message when the request is invalid, else None."""
+    prompt = (template_prompt or "").strip()
+    if not prompt:
+        return "模板内容不能为空"
+    if len(prompt) > CUSTOM_SUMMARY_MAX_PROMPT_CHARS:
+        return f"模板不能超过 {CUSTOM_SUMMARY_MAX_PROMPT_CHARS} 字"
+    if len(template_name or "") > CUSTOM_SUMMARY_MAX_NAME_CHARS:
+        return f"模板名称不能超过 {CUSTOM_SUMMARY_MAX_NAME_CHARS} 字"
+    if len(segments) > CUSTOM_SUMMARY_MAX_SEGMENTS:
+        return "单次生成的逐字稿分段数超限"
+    text_chars = sum(len(str(s.get("text", "")).strip()) for s in segments if isinstance(s, dict))
+    if text_chars < 4:
+        return "这场录音没有可用的逐字稿"
+    return None
+
+
+async def generate_custom_summary(
+    *,
+    title: str,
+    segments: list[dict[str, Any]],
+    duration: float,
+    template_prompt: str,
+    template_name: str = "",
+    recorded_at: str = "",
+    llm_config: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Generate a plain-text summary following a user-editable template.
+
+    Route order mirrors analyze_meeting(): request LLM -> env / saved llm_config.json -> shared cloud hub.
+    Unlike the standard minutes there is no heuristic fallback: a fake "template summary" would mislead
+    (e.g. a parent receiving invented homework), so CustomSummaryError is raised instead.
+    """
+    cfg = llm_config or {}
+    saved = load_saved_llm_config()
+    req_base = (cfg.get("apiBase") or "").strip()
+    req_key = (cfg.get("apiKey") or "").strip()
+    req_model = (cfg.get("model") or "").strip()
+    if req_base and (req_key or _is_local_llm_url(req_base)):
+        api_base, api_key, model = req_base, req_key, req_model or "deepseek-chat"
+    else:
+        api_base = (os.getenv("MEETING_LLM_API_BASE") or saved.get("apiBase") or "").strip()
+        api_key = (os.getenv("MEETING_LLM_API_KEY") or saved.get("apiKey") or "").strip()
+        model = (os.getenv("MEETING_LLM_MODEL") or saved.get("model") or "deepseek-chat").strip()
+
+    last_error = ""
+    if api_base and (api_key or _is_local_llm_url(api_base)):
+        try:
+            content = await _custom_summary_with_llm(
+                title=title,
+                segments=segments,
+                duration=duration,
+                recorded_at=recorded_at,
+                template_name=template_name,
+                template_prompt=template_prompt,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+            )
+            if content:
+                return {"content": content, "provider": f"llm:{model}"}
+            last_error = "大模型返回空内容"
+        except Exception as exc:  # noqa: BLE001 - never leak keys/URLs, just log type
+            last_error = "大模型调用失败"
+            print(f"[analyzer] custom summary LLM failed ({model}): {type(exc).__name__}", flush=True)
+
+    if os.getenv("MEETING_SCRIBE_DISABLE_CLOUD_ANALYZE", "").strip() != "1":
+        cloud_base = (os.getenv("MEETING_SCRIBE_CLOUD_URL") or DEFAULT_CLOUD_HUB_URL).strip().rstrip("/")
+        if cloud_base:
+            try:
+                headers = {"Content-Type": "application/json"}
+                access_code = os.getenv("MEETING_SCRIBE_ACCESS_CODE", "").strip()
+                if access_code:
+                    headers["X-Access-Code"] = access_code
+                async with httpx.AsyncClient(timeout=150.0) as client:
+                    resp = await client.post(
+                        f"{cloud_base}/api/custom-summary",
+                        headers=headers,
+                        json={
+                            "title": title,
+                            "duration": duration,
+                            "recordedAt": recorded_at,
+                            "segments": segments,
+                            "templateName": template_name,
+                            "templatePrompt": template_prompt,
+                        },
+                    )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    content = _clean_custom_output(str((data or {}).get("content") or ""))
+                    if content:
+                        return {"content": content, "provider": str(data.get("provider") or "cloud")}
+                last_error = f"云端服务返回 {resp.status_code}"
+            except Exception as exc:  # noqa: BLE001
+                last_error = "云端服务暂不可用"
+                print(f"[analyzer] cloud custom summary unavailable: {type(exc).__name__}", flush=True)
+
+    raise CustomSummaryError(last_error or "未配置可用的大模型")

@@ -30,6 +30,8 @@ ALLOWED_EVENTS: set[str] = {
     "playback_seek",
     "feedback_submitted",
     "bootstrap_failed",
+    "profession_selected",
+    "custom_summary_generated",
 }
 
 ALLOWED_PLATFORMS: set[str] = {"macos", "windows", "chrome", "web", "unknown"}
@@ -52,6 +54,14 @@ FEEDBACK_TAG_LABELS: dict[str, str] = {
     "slow_speed": "速度较慢",
     "poor_summary": "纪要不够准",
     "other": "其他",
+}
+
+PROFESSION_LABELS: dict[str, str] = {
+    "general": "通用办公",
+    "teacher": "教师 / 教培",
+    "product": "产品 / 研发",
+    "sales": "销售 / 客户成功",
+    "custom": "自定义职业",
 }
 
 # Strict per-key validation schema: (kind, bounds/allowed_set)
@@ -83,6 +93,9 @@ ALLOWED_PROP_SPEC: dict[str, tuple[str, Any]] = {
             "webm",
             "wechat_summary",
             "wechat_actions",
+            "wechat_custom",
+            "custom_md",
+            "custom_txt",
             "copy_all",
             "unknown",
         },
@@ -131,6 +144,9 @@ ALLOWED_PROP_SPEC: dict[str, tuple[str, Any]] = {
     "rating": ("enum", {"up", "down"}),
     "tags": ("tags", ALLOWED_FEEDBACK_TAGS),
     "note": ("feedback_note", 160),
+    # Profession picker: only the preset id (never custom labels, prompts or summary text)
+    "profession": ("enum", {"general", "teacher", "product", "sales", "custom", "unknown"}),
+    "success": ("bool", None),
 }
 
 _CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -517,6 +533,10 @@ class TelemetryStore:
         summary_providers: Counter[str] = Counter()
         error_reasons: Counter[str] = Counter()
         feedback_tags: Counter[str] = Counter()
+        profession_selections: Counter[str] = Counter()
+        custom_summary_by_profession: Counter[str] = Counter()
+        custom_summary_ok = 0
+        custom_summary_fail = 0
 
         # Hourly buckets (0..23 CST)
         hourly_events = [0] * 24
@@ -696,6 +716,14 @@ class TelemetryStore:
                 )
             elif ev_name == "export_clicked":
                 export_formats[str(props.get("format") or "unknown")] += 1
+            elif ev_name == "profession_selected":
+                profession_selections[str(props.get("profession") or "unknown")] += 1
+            elif ev_name == "custom_summary_generated":
+                if props.get("success"):
+                    custom_summary_ok += 1
+                    custom_summary_by_profession[str(props.get("profession") or "unknown")] += 1
+                else:
+                    custom_summary_fail += 1
             elif ev_name == "feedback_submitted":
                 rating = str(props.get("rating") or "")
                 if rating == "up":
@@ -810,6 +838,8 @@ class TelemetryStore:
                 "feedbackDown": feedback_down,
                 "feedbackTotal": total_feedback,
                 "feedbackPositiveRate": feedback_positive_rate,
+                "customSummaryGenerated": custom_summary_ok,
+                "customSummaryFailed": custom_summary_fail,
             },
             "activityByHour": activity_by_hour,
             "activityByDay": activity_by_day,
@@ -848,8 +878,13 @@ class TelemetryStore:
                         "json": "导出 JSON",
                         "wav": "导出原始录音 (.wav)",
                         "copy_all": "复制全文",
+                        "wechat_custom": "复制专属总结",
+                        "custom_md": "导出专属总结 (.md)",
+                        "custom_txt": "导出专属总结 (.txt)",
                     },
                 ),
+                "professions": _counter_list(profession_selections, PROFESSION_LABELS),
+                "customSummaryByProfession": _counter_list(custom_summary_by_profession, PROFESSION_LABELS),
                 "summaryProviders": _counter_list(summary_providers),
                 "errorReasons": _counter_list(error_reasons),
                 "feedbackTags": _counter_list(feedback_tags, FEEDBACK_TAG_LABELS),

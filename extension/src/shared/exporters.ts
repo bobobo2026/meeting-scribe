@@ -1,4 +1,5 @@
 import type { MeetingRecord } from "./types";
+import { customSummaryToMarkdown, listCustomSummaries } from "./customSummary";
 
 export function formatMmSs(seconds: number): string {
   const safe = Math.max(0, Math.round(seconds));
@@ -93,6 +94,16 @@ export function exportToMarkdown(meeting: MeetingRecord): string {
       for (const pt of topic.points) {
         lines.push(`- ${pt}`);
       }
+      lines.push("");
+    }
+  }
+
+  const customs = listCustomSummaries(meeting);
+  if (customs.length) {
+    for (const cs of customs) {
+      lines.push(`## 专属总结 · ${cs.templateName}`);
+      lines.push("");
+      lines.push(customSummaryToMarkdown(cs, 3));
       lines.push("");
     }
   }

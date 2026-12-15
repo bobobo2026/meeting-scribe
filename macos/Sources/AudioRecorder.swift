@@ -152,12 +152,12 @@ final class Wav16kTrackWriter {
 }
 
 func rmsToMeterLevel(_ rms: Float) -> Float {
-    // Perceptual logarithmic dB VU scale: <= -60 dB -> 0.0, -56 dB .. -8 dB -> 0.0 .. 1.0
-    if rms <= 0.001 {
-        return rms <= 0.0005 ? 0.0 : (rms - 0.0005) / 0.0005 * 0.05
+    // Perceptual logarithmic dB VU scale for digital system audio: <= -52 dB -> 0.0, -48 dB .. -6 dB -> 0.0 .. 1.0
+    if rms <= 0.0025 {
+        return 0.0
     }
     let db = 20.0 * log10f(max(rms, 1e-6))
-    let norm = (db + 56.0) / 48.0
+    let norm = (db + 48.0) / 42.0
     return max(0.0, min(1.0, norm))
 }
 
@@ -236,6 +236,526 @@ final class MicAutoGainProcessor {
             }
         }
         return (out, rawPeak, gain)
+    }
+}
+
+/// Real-time 16 kHz dual-track acoustic echo canceller (NLMS + waveform/envelope DTD + residual echo gate)
+/// paired with echo-aware AGC and a noise-floor-calibrated perceptual VU meter.
+/// - Never boosts speaker echo when remote audio is active (freezes AGC & suppresses speaker bleed).
+/// - Preserves simultaneous double-talk and boosts genuine quiet near-end speech when remote is silent.
+/// - Automatically bypasses echo suppression when user wears headphones (zero correlation).
+final class DualTrackAudioProcessor {
+    private let lock = NSLock()
+    private let dualMode: Bool
+    private let frameLen = 160       // 10 ms at 16 kHz
+    private let remBufLen = 6400     // 400 ms remote reference lookback
+    private let micHistLen = 1024    // 64 ms waveform window for fine xcorr
+    private let envLen = 200         // 2.0 s of 10 ms RMS envelopes
+    private let nlmsLen = 128        // 8 ms adaptive FIR around fine acoustic lag
+
+    private var remBuf: [Float]
+    private var micHist: [Float]
+    private var remEnv: [Float]
+    private var micEnv: [Float]
+    private var remPending: [Float] = []
+    private var micPending: [Float] = []
+
+    private var envCount = 0
+    private var frameIdx = 0
+
+    private var echoCoupled = false
+    private var leakInitialized = false
+    private var estLagSamples = 640  // ~40 ms initial guess
+    private var estLeakRatio: Float = 0.08
+    private var estEnvCorr: Float = 0.0
+    private var lastWaveCorr: Float = 0.0
+    private var consecutiveWaveHits = 0
+    private var couplingHits = 0
+    private var echoHoldFrames = 0
+
+    private var nlmsW: [Float]
+    private var gateGain: Float = 1.0
+
+    private var agcGain: Float = 1.0
+    private var noiseFloor: Float = 0.001
+    private var floorInit = false
+    private var lastVu: Float = 0.0
+
+    init(dualMode: Bool) {
+        self.dualMode = dualMode
+        self.remBuf = [Float](repeating: 0, count: remBufLen)
+        self.micHist = [Float](repeating: 0, count: micHistLen)
+        self.remEnv = [Float](repeating: 0, count: envLen)
+        self.micEnv = [Float](repeating: 0, count: envLen)
+        self.nlmsW = [Float](repeating: 0, count: nlmsLen)
+    }
+
+    func resetForDeviceSwitch() {
+        lock.lock()
+        defer { lock.unlock() }
+        for i in 0..<nlmsLen { nlmsW[i] = 0 }
+        echoCoupled = false
+        leakInitialized = false
+        consecutiveWaveHits = 0
+        couplingHits = 0
+        echoHoldFrames = 0
+        lastWaveCorr = 0
+        gateGain = 1.0
+        agcGain = 1.0
+        floorInit = false
+        micPending.removeAll(keepingCapacity: true)
+    }
+
+    func pushRemote(pcm: [Int16]) {
+        guard dualMode, !pcm.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let scale: Float = 1.0 / 32768.0
+        remPending.reserveCapacity(remPending.count + pcm.count)
+        for s in pcm {
+            remPending.append(Float(s) * scale)
+        }
+        var offset = 0
+        while remPending.count - offset >= frameLen {
+            let end = offset + frameLen
+            // Shift remBuf left by frameLen and append new 10 ms frame
+            remBuf.withUnsafeMutableBufferPointer { dst in
+                guard let base = dst.baseAddress else { return }
+                memmove(base, base.advanced(by: frameLen), (remBufLen - frameLen) * MemoryLayout<Float>.size)
+                var sumSq: Float = 0
+                for i in 0..<frameLen {
+                    let v = remPending[offset + i]
+                    base[remBufLen - frameLen + i] = v
+                    sumSq += v * v
+                }
+                let rms = sqrtf(sumSq / Float(frameLen))
+                remEnv.withUnsafeMutableBufferPointer { eb in
+                    guard let eBase = eb.baseAddress else { return }
+                    memmove(eBase, eBase.advanced(by: 1), (envLen - 1) * MemoryLayout<Float>.size)
+                    eBase[envLen - 1] = rms
+                }
+            }
+            offset = end
+        }
+        if offset > 0 {
+            remPending.removeFirst(offset)
+        }
+    }
+
+    func processMic(pcm: [Int16]) -> (pcm: [Int16], level: Float) {
+        guard !pcm.isEmpty else { return ([], 0) }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let scale: Float = 1.0 / 32768.0
+        micPending.reserveCapacity(micPending.count + pcm.count)
+        for s in pcm {
+            micPending.append(Float(s) * scale)
+        }
+
+        var outPcm: [Int16] = []
+        outPcm.reserveCapacity(pcm.count)
+        var maxVu: Float = 0.0
+        var processedAny = false
+        var offset = 0
+
+        while micPending.count - offset >= frameLen {
+            let frame = Array(micPending[offset..<(offset + frameLen)])
+            offset += frameLen
+            let (outFrame, vu) = processMicFrameLocked(frame)
+            processedAny = true
+            if vu > maxVu { maxVu = vu }
+            for v in outFrame {
+                let c = max(-1.0 as Float, min(1.0 as Float, v))
+                outPcm.append(Int16(c * 32767.0))
+            }
+        }
+        if offset > 0 {
+            micPending.removeFirst(offset)
+        }
+        if processedAny {
+            lastVu = maxVu
+        }
+        return (outPcm, lastVu)
+    }
+
+    private func fastWaveXcorrLocked(lagMin: Int, lagMax: Int, step: Int) -> (corr: Float, lag: Int) {
+        // Subsample 1024-sample window by 2 -> 512 samples (random chance max over 200 lags < 0.18)
+        let subCount = micHistLen / 2
+        var mMean: Float = 0
+        for i in 0..<subCount { mMean += micHist[i * 2] }
+        mMean /= Float(subCount)
+
+        var mZero = [Float](repeating: 0, count: subCount)
+        var mNormSq: Float = 0
+        for i in 0..<subCount {
+            let v = micHist[i * 2] - mMean
+            mZero[i] = v
+            mNormSq += v * v
+        }
+        let mNorm = sqrtf(mNormSq)
+        if mNorm < 1e-6 { return (0, estLagSamples) }
+
+        var bestC: Float = 0
+        var bestLag = estLagSamples
+        var lag = max(0, lagMin)
+        let hi = min(remBufLen - micHistLen, lagMax)
+        while lag <= hi {
+            let start = remBufLen - lag - micHistLen
+            var rMean: Float = 0
+            for i in 0..<subCount { rMean += remBuf[start + i * 2] }
+            rMean /= Float(subCount)
+
+            var dot: Float = 0
+            var rNormSq: Float = 0
+            for i in 0..<subCount {
+                let rv = remBuf[start + i * 2] - rMean
+                dot += mZero[i] * rv
+                rNormSq += rv * rv
+            }
+            let rNorm = sqrtf(rNormSq)
+            if rNorm >= 1e-5 {
+                let c = abs(dot) / (mNorm * rNorm + 1e-12)
+                if c > bestC {
+                    bestC = c
+                    bestLag = lag
+                }
+            }
+            lag += step
+        }
+        return (bestC, bestLag)
+    }
+
+    private func updateEnvelopeModelLocked() {
+        let cnt = min(envCount, envLen)
+        guard cnt >= 40 else { return }
+        let baseIdx = envLen - cnt
+
+        var bestC: Float = 0
+        var bestLagF = estLagSamples / frameLen
+        var evaluatedAnyLag = false
+        for lf in 0...21 {
+            let nPairs = cnt - lf
+            if nPairs < 30 { continue }
+            var sumA: Float = 0
+            var sumB: Float = 0
+            var activeN = 0
+            for i in 0..<nPairs {
+                let a = remEnv[baseIdx + i]
+                if a > 0.008 {
+                    sumA += a
+                    sumB += micEnv[baseIdx + i + lf]
+                    activeN += 1
+                }
+            }
+            if activeN < 15 { continue }
+            evaluatedAnyLag = true
+            let meanA = sumA / Float(activeN)
+            let meanB = sumB / Float(activeN)
+            var cov: Float = 0
+            var varA: Float = 0
+            var varB: Float = 0
+            for i in 0..<nPairs {
+                let a = remEnv[baseIdx + i]
+                if a > 0.008 {
+                    let da = a - meanA
+                    let db = micEnv[baseIdx + i + lf] - meanB
+                    cov += da * db
+                    varA += da * da
+                    varB += db * db
+                }
+            }
+            if varA > 1e-12 && varB > 1e-12 {
+                let c = cov / sqrtf(varA * varB)
+                if c > bestC {
+                    bestC = c
+                    bestLagF = lf
+                }
+            }
+        }
+
+        estEnvCorr = bestC
+        if bestC >= 0.40 {
+            echoCoupled = true
+            couplingHits = min(10, couplingHits + 2)
+            var ratios: [Float] = []
+            let nPairs = cnt - bestLagF
+            for i in 0..<nPairs {
+                let a = remEnv[baseIdx + i]
+                if a > 0.012 {
+                    ratios.append(micEnv[baseIdx + i + bestLagF] / max(a, 1e-5))
+                }
+            }
+            if ratios.count >= 12 {
+                ratios.sort()
+                let med = max(0.003, min(1.2, ratios[ratios.count / 2]))
+                estLeakRatio = leakInitialized ? (estLeakRatio * 0.65 + med * 0.35) : med
+                leakInitialized = true
+            }
+        } else if evaluatedAnyLag && bestC < 0.18 && lastWaveCorr < 0.25 {
+            couplingHits = max(0, couplingHits - 1)
+            if couplingHits == 0 {
+                echoCoupled = false
+            }
+        }
+    }
+
+    private func processMicFrameLocked(_ frame: [Float]) -> (out: [Float], vu: Float) {
+        frameIdx += 1
+        envCount += 1
+
+        // Update 64ms mic waveform history
+        micHist.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            memmove(base, base.advanced(by: frameLen), (micHistLen - frameLen) * MemoryLayout<Float>.size)
+            for i in 0..<frameLen {
+                base[micHistLen - frameLen + i] = frame[i]
+            }
+        }
+
+        var rawSumSq: Float = 0
+        for s in frame { rawSumSq += s * s }
+        let rawRms = sqrtf(rawSumSq / Float(frameLen))
+
+        micEnv.withUnsafeMutableBufferPointer { eb in
+            guard let eBase = eb.baseAddress else { return }
+            memmove(eBase, eBase.advanced(by: 1), (envLen - 1) * MemoryLayout<Float>.size)
+            eBase[envLen - 1] = rawRms
+        }
+
+        var remRecentPeak: Float = 0
+        if dualMode {
+            for i in (envLen - 26)..<envLen {
+                if remEnv[i] > remRecentPeak { remRecentPeak = remEnv[i] }
+            }
+        }
+        let remActive = dualMode && remRecentPeak > 0.008
+
+        if dualMode && frameIdx % 20 == 0 {
+            updateEnvelopeModelLocked()
+        }
+
+        // Waveform cross-correlation lag/echo lock (only when dualMode & remote active)
+        if dualMode {
+            let xcorrPeriod = (frameIdx < 100 || !echoCoupled || lastWaveCorr < 0.32) ? 2 : 4
+            if remActive && rawRms > 0.0003 && (frameIdx % xcorrPeriod == 0) {
+                var c: Float = 0
+                var lag = estLagSamples
+                if echoCoupled && lastWaveCorr >= 0.32 {
+                    let narrow = fastWaveXcorrLocked(
+                        lagMin: max(0, estLagSamples - 160),
+                        lagMax: min(3520, estLagSamples + 160),
+                        step: 4
+                    )
+                    c = narrow.corr
+                    lag = narrow.lag
+                    if c < 0.30 {
+                        let coarse = fastWaveXcorrLocked(lagMin: 0, lagMax: 3520, step: 16)
+                        if coarse.corr > c {
+                            let fine = fastWaveXcorrLocked(
+                                lagMin: max(0, coarse.lag - 24),
+                                lagMax: min(3520, coarse.lag + 24),
+                                step: 2
+                            )
+                            c = fine.corr
+                            lag = fine.lag
+                        }
+                    }
+                } else {
+                    let coarse = fastWaveXcorrLocked(lagMin: 0, lagMax: 3520, step: 16)
+                    let fine = fastWaveXcorrLocked(
+                        lagMin: max(0, coarse.lag - 24),
+                        lagMax: min(3520, coarse.lag + 24),
+                        step: 2
+                    )
+                    c = fine.corr
+                    lag = fine.lag
+                }
+
+                lastWaveCorr = c
+                if c >= 0.38 || (echoCoupled && c >= 0.30) {
+                    consecutiveWaveHits += 1
+                    if abs(lag - estLagSamples) > 48 {
+                        for k in 0..<nlmsLen { nlmsW[k] = 0 }
+                    }
+                    estLagSamples = lag
+                    if consecutiveWaveHits >= 2 || c >= 0.45 {
+                        echoCoupled = true
+                        couplingHits = min(10, couplingHits + 2)
+                    }
+                    let lagF = min(envLen - 1, max(0, lag / frameLen))
+                    let rAtLag = remEnv[envLen - 1 - lagF]
+                    if rAtLag > 0.008 {
+                        let instRatio = max(0.003, min(1.2, rawRms / rAtLag))
+                        if !leakInitialized {
+                            estLeakRatio = instRatio
+                            leakInitialized = true
+                        } else {
+                            estLeakRatio = estLeakRatio * 0.72 + instRatio * 0.28
+                        }
+                    }
+                } else {
+                    consecutiveWaveHits = 0
+                }
+            } else if !remActive {
+                lastWaveCorr *= 0.85
+                consecutiveWaveHits = 0
+            }
+        }
+
+        // Compute reverb-dilated expected echo around estimated lag
+        let lagF = min(envLen - 1, max(0, estLagSamples / frameLen))
+        let tLo = max(0, lagF - 2)
+        let tHi = min(envLen - 1, lagF + 18)
+        var remTailRms: Float = 0
+        if dualMode && tHi >= tLo {
+            for offsetF in tLo...tHi {
+                let v = remEnv[envLen - 1 - offsetF]
+                if v > remTailRms { remTailRms = v }
+            }
+        }
+        let expectedEcho = remTailRms * estLeakRatio
+
+        var isPureEcho = false
+        var isDoubleTalk = false
+        if dualMode {
+            if remActive {
+                let strongWaveMatch = (lastWaveCorr >= 0.42) || (echoCoupled && lastWaveCorr >= 0.28)
+                if strongWaveMatch {
+                    if echoCoupled && rawRms > max(0.035, expectedEcho * 3.0) && lastWaveCorr < 0.48 {
+                        isDoubleTalk = true
+                    } else {
+                        isPureEcho = true
+                        echoHoldFrames = 15 // 150ms reverb holdover
+                    }
+                } else if echoCoupled && rawRms <= max(0.0025, expectedEcho * 2.3) {
+                    isPureEcho = true
+                    echoHoldFrames = max(echoHoldFrames, 12)
+                } else if echoCoupled && rawRms > max(0.015, expectedEcho * 2.3) {
+                    isDoubleTalk = true
+                    echoHoldFrames = 0
+                }
+            } else if echoHoldFrames > 0 {
+                echoHoldFrames -= 1
+                if echoCoupled && rawRms <= max(0.003, expectedEcho * 2.1) {
+                    isPureEcho = true
+                }
+            }
+        }
+
+        // NLMS linear echo subtraction when coupled and remote active
+        var cleaned = frame
+        if dualMode && echoCoupled && remActive {
+            let half = nlmsLen / 2
+            let adapt = isPureEcho && !isDoubleTalk
+            let mu: Float = 0.25
+            for i in 0..<frameLen {
+                let refEnd = remBufLen - frameLen + i - estLagSamples + half
+                let refStart = refEnd - nlmsLen
+                if refStart >= 0 && refEnd <= remBufLen {
+                    var yHat: Float = 0
+                    var normSq: Float = 1e-4
+                    for k in 0..<nlmsLen {
+                        let xk = remBuf[refStart + k]
+                        yHat += nlmsW[k] * xk
+                        normSq += xk * xk
+                    }
+                    let err = frame[i] - yHat
+                    cleaned[i] = err
+                    if adapt {
+                        let step = (mu * err) / normSq
+                        for k in 0..<nlmsLen {
+                            nlmsW[k] += step * remBuf[refStart + k]
+                        }
+                    }
+                }
+            }
+        }
+
+        // Smooth residual echo gate
+        let targetGate: Float = isPureEcho ? 0.015 : 1.0
+        let gateAlpha: Float = (targetGate < gateGain) ? 0.78 : 0.30
+        gateGain = gateGain * (1.0 - gateAlpha) + targetGate * gateAlpha
+        if gateGain < 0.995 {
+            for i in 0..<frameLen { cleaned[i] *= gateGain }
+        }
+
+        // Echo-aware AGC: ONLY adapts upward when remote is SILENT and NOT echo!
+        var cSumSq: Float = 0
+        var cPeak: Float = 0
+        for v in cleaned {
+            cSumSq += v * v
+            let a = abs(v)
+            if a > cPeak { cPeak = a }
+        }
+        let cRms = sqrtf(cSumSq / Float(frameLen))
+
+        if !remActive && !isPureEcho && echoHoldFrames == 0 {
+            if !floorInit {
+                floorInit = true
+                noiseFloor = max(0.00005, min(0.012, cRms))
+            } else if cRms < noiseFloor {
+                noiseFloor = noiseFloor * 0.85 + cRms * 0.15
+            } else if cRms < noiseFloor * 2.5 {
+                noiseFloor = noiseFloor * 0.96 + cRms * 0.04
+            } else {
+                noiseFloor = noiseFloor * 0.998 + cRms * 0.002
+            }
+            noiseFloor = max(0.00005, min(0.012, noiseFloor))
+
+            let speechGate = max(0.0008, noiseFloor * 3.0)
+            let maxSafeGain = max(1.0 as Float, min(12.0 as Float, 0.022 / max(noiseFloor, 0.0001)))
+            if cRms >= speechGate {
+                let desByRms = 0.095 / max(cRms, 1e-5)
+                let desByPeak = 0.82 / max(cPeak, 1e-5)
+                let desired = max(1.0 as Float, min(maxSafeGain, min(desByRms, desByPeak)))
+                agcGain = (desired < agcGain)
+                    ? (agcGain * 0.45 + desired * 0.55)
+                    : (agcGain * 0.78 + desired * 0.22)
+            } else {
+                agcGain = 1.0 + (agcGain - 1.0) * 0.99
+                if agcGain < 1.01 { agcGain = 1.0 }
+            }
+        } else {
+            // Remote active or echo holdover: NEVER boost upward! Fast release on echo so prior turn AGC never boosts speaker return
+            let decay: Float = isPureEcho ? 0.60 : 0.78
+            agcGain = 1.0 + (agcGain - 1.0) * decay
+            if agcGain < 1.01 { agcGain = 1.0 }
+        }
+
+        var out = cleaned
+        if agcGain > 1.02 {
+            for i in 0..<frameLen {
+                let v = cleaned[i] * agcGain
+                if v > 0.88 {
+                    out[i] = 0.88 + 0.12 * tanhf((v - 0.88) / 0.12)
+                } else if v < -0.88 {
+                    out[i] = -0.88 + 0.12 * tanhf((v + 0.88) / 0.12)
+                } else {
+                    out[i] = v
+                }
+            }
+        }
+
+        // Noise-floor-calibrated perceptual VU meter (quiet room & suppressed echo stay 0.0)
+        var outSumSq: Float = 0
+        for v in out { outSumSq += v * v }
+        let outRms = sqrtf(outSumSq / Float(frameLen))
+
+        let vu: Float
+        if isPureEcho || gateGain < 0.25 {
+            vu = 0.0
+        } else {
+            let effFloor = max(0.0022, noiseFloor * agcGain * 1.45)
+            let excess = sqrtf(max(0.0, outRms * outRms - effFloor * effFloor))
+            if excess <= 0.0025 {
+                vu = 0.0
+            } else {
+                let db = 20.0 * log10f(max(excess, 1e-6))
+                vu = max(0.0, min(1.0, (db + 44.0) / 38.0))
+            }
+        }
+        return (out, vu)
     }
 }
 
@@ -972,7 +1492,6 @@ final class MicrophoneCapture {
         self.formatASBD = asbd
 
         let localResampler = LinearResamplerTo16k(inputSampleRate: asbd.mSampleRate)
-        let localAgc = MicAutoGainProcessor()
         let capturedAsbd = asbd
 
         var procID: AudioDeviceIOProcID?
@@ -989,8 +1508,9 @@ final class MicrophoneCapture {
             let mono = SystemAudioTapCapture.extractMonoFloat(buffers: buffers, asbd: capturedAsbd)
             guard !mono.isEmpty else { return }
 
-            let (boosted, _, _) = localAgc.process(mono)
-            let (pcm, level) = localResampler.process(monoSamples: boosted)
+            // Pass raw linear 16kHz PCM to NativeDualRecorder so DualTrackAudioProcessor runs
+            // reference-aware AEC BEFORE any echo-aware microphone AGC!
+            let (pcm, level) = localResampler.process(monoSamples: mono)
             if !pcm.isEmpty || level > 0 {
                 self.onPcmSamples?(pcm, level)
             }
@@ -1030,7 +1550,6 @@ final class MicrophoneCapture {
         }
 
         let localResampler = LinearResamplerTo16k(inputSampleRate: format.sampleRate)
-        let localAgc = MicAutoGainProcessor()
 
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
             guard let self, let channelData = buffer.floatChannelData else { return }
@@ -1051,8 +1570,7 @@ final class MicrophoneCapture {
                     mono[i] += samples[i] * invCh
                 }
             }
-            let (boosted, _, _) = localAgc.process(mono)
-            let (pcm, level) = localResampler.process(monoSamples: boosted)
+            let (pcm, level) = localResampler.process(monoSamples: mono)
             if !pcm.isEmpty || level > 0 {
                 self.onPcmSamples?(pcm, level)
             }
@@ -1325,6 +1843,7 @@ final class NativeDualRecorder {
     private var systemCapture: SystemAudioTapCapture?
     private var micWriter: Wav16kTrackWriter?
     private var remoteWriter: Wav16kTrackWriter?
+    private var dualProcessor: DualTrackAudioProcessor?
 
     private var micLevel: Float = 0
     private var remoteLevel: Float = 0
@@ -1365,8 +1884,10 @@ final class NativeDualRecorder {
         preferredMicUID = uid
         stateLock.lock()
         let cap = isRecording ? micCapture : nil
+        let proc = dualProcessor
         stateLock.unlock()
         if let cap {
+            proc?.resetForDeviceSwitch()
             try cap.switchDevice(preferredDeviceUID: uid.isEmpty ? nil : uid)
         } else {
             let resolved = AudioInputDeviceCatalog.resolveInputDevice(preferredUID: uid)
@@ -1451,6 +1972,10 @@ final class NativeDualRecorder {
                     var rWriter: Wav16kTrackWriter?
                     var mCap: MicrophoneCapture?
                     var sCap: SystemAudioTapCapture?
+                    let proc = DualTrackAudioProcessor(dualMode: mode == "dual")
+                    self.stateLock.lock()
+                    self.dualProcessor = proc
+                    self.stateLock.unlock()
 
                     if needsMic {
                         mWriter = try Wav16kTrackWriter(url: dir.appendingPathComponent("mic.wav"))
@@ -1570,6 +2095,7 @@ final class NativeDualRecorder {
         systemCapture = nil
         micWriter = nil
         remoteWriter = nil
+        dualProcessor = nil
         micLevel = 0
         remoteLevel = 0
         startDate = nil
@@ -1600,21 +2126,35 @@ final class NativeDualRecorder {
         let active = isRecording && !isPaused
         let elapsed = activeElapsedLocked(at: Date())
         let writer = (source == "mic") ? micWriter : remoteWriter
-        if active {
+        let proc = dualProcessor
+        stateLock.unlock()
+
+        guard active else { return }
+
+        var samplesToWrite = pcm
+        var meterLevel = level
+        if source == "remote" {
+            proc?.pushRemote(pcm: pcm)
+        } else if let proc, !pcm.isEmpty {
+            let processed = proc.processMic(pcm: pcm)
+            samplesToWrite = processed.pcm
+            meterLevel = processed.level
+        }
+
+        stateLock.lock()
+        if isRecording && !isPaused {
             if source == "mic" {
-                micLevel = level
+                micLevel = meterLevel
                 lastMicUpdate = Date()
             } else {
-                remoteLevel = level
+                remoteLevel = meterLevel
                 lastRemoteUpdate = Date()
             }
         }
         stateLock.unlock()
 
-        guard active, let writer else { return }
-        if !pcm.isEmpty {
-            writer.append(samples: pcm, activeElapsedSec: elapsed)
-        }
+        guard let writer, !samplesToWrite.isEmpty else { return }
+        writer.append(samples: samplesToWrite, activeElapsedSec: elapsed)
     }
 
     private func makeSessionId() -> String {
@@ -1685,8 +2225,86 @@ func runAudioSelfTest() -> Bool {
             fputs("Self-test failed: MicAutoGainProcessor amplified steady room noise (gain=\(roomGain))\n", stderr)
             return false
         }
-        guard rmsToMeterLevel(0.003) >= 0.1 && rmsToMeterLevel(0.0001) == 0.0 else {
+        guard rmsToMeterLevel(0.015) >= 0.2 && rmsToMeterLevel(0.001) == 0.0 else {
             fputs("Self-test failed: perceptual dB meter scale invalid\n", stderr)
+            return false
+        }
+
+        // 1c. Test DualTrackAudioProcessor: crushes speaker echo, keeps quiet room flat 0, preserves double-talk & quiet near-end speech
+        let dualProc = DualTrackAudioProcessor(dualMode: true)
+        let lagSamples = 640 // 40 ms acoustic lag
+        var remSig = [Int16](repeating: 0, count: 32000) // 2.0s speech-like broadband signal
+        for i in 0..<remSig.count {
+            let t = Float(i) / 16000.0
+            let env: Float = 0.5 + 0.5 * sinf(2.0 * .pi * 3.1 * t)
+            let v = env * (0.14 * sinf(2.0 * .pi * 260.0 * t) + 0.11 * sinf(2.0 * .pi * 730.0 * t) + 0.08 * sinf(2.0 * .pi * 1490.0 * t))
+            remSig[i] = Int16(max(-1.0, min(1.0, v)) * 32767.0)
+        }
+        var echoMic = [Int16](repeating: 0, count: 32000)
+        for i in lagSamples..<echoMic.count {
+            echoMic[i] = Int16(Float(remSig[i - lagSamples]) * 0.18)
+        }
+        var echoActiveFrames = 0
+        var echoTailSq: Double = 0
+        var echoTailN = 0
+        for f in 0..<200 {
+            let s = f * 160
+            dualProc.pushRemote(pcm: Array(remSig[s..<(s + 160)]))
+            let (out, vu) = dualProc.processMic(pcm: Array(echoMic[s..<(s + 160)]))
+            if f >= 40 { // after 400ms initial convergence
+                if vu > 0.08 { echoActiveFrames += 1 }
+                for x in out { let fv = Double(x) / 32768.0; echoTailSq += fv * fv; echoTailN += 1 }
+            }
+        }
+        let echoOutRms = sqrt(echoTailSq / Double(max(1, echoTailN)))
+        guard echoActiveFrames <= 3 && echoOutRms < 0.005 else {
+            fputs("Self-test failed: DualTrackAudioProcessor leaked speaker echo (activeFrames=\(echoActiveFrames), outRms=\(echoOutRms))\n", stderr)
+            return false
+        }
+        // Double-talk on same processor: loud uncorrelated near-end voice breaks through cleanly
+        var dtActiveFrames = 0
+        var dtOutSq: Double = 0
+        var dtOutN = 0
+        for f in 0..<100 {
+            let s = f * 160
+            let rChunk = Array(remSig[s..<(s + 160)])
+            var mChunk = [Int16](repeating: 0, count: 160)
+            for j in 0..<160 {
+                let idx = s + j
+                let t = Float(idx) / 16000.0
+                let echoPart = (idx >= lagSamples) ? Float(remSig[idx - lagSamples]) / 32768.0 * 0.18 : 0.0
+                let nearVoice: Float = 0.22 * sinf(2.0 * .pi * 410.0 * t + 0.7) + 0.12 * sinf(2.0 * .pi * 980.0 * t)
+                let comb = max(-1.0, min(1.0, echoPart + nearVoice))
+                mChunk[j] = Int16(comb * 32767.0)
+            }
+            dualProc.pushRemote(pcm: rChunk)
+            let (out, vu) = dualProc.processMic(pcm: mChunk)
+            if f >= 15 {
+                if vu > 0.25 { dtActiveFrames += 1 }
+                for x in out { let fv = Double(x) / 32768.0; dtOutSq += fv * fv; dtOutN += 1 }
+            }
+        }
+        let dtOutRms = sqrt(dtOutSq / Double(max(1, dtOutN)))
+        guard dtActiveFrames >= 50 && dtOutRms >= 0.08 else {
+            fputs("Self-test failed: DualTrackAudioProcessor suppressed double-talk (activeFrames=\(dtActiveFrames), outRms=\(dtOutRms))\n", stderr)
+            return false
+        }
+        // Quiet room (remote silent, steady ambient floor ~0.004) must stay VU=0.0
+        let roomProc = DualTrackAudioProcessor(dualMode: true)
+        let silent160 = [Int16](repeating: 0, count: 160)
+        var roomMaxVu: Float = 0
+        for f in 0..<60 {
+            var room160 = [Int16](repeating: 0, count: 160)
+            for j in 0..<160 {
+                let v: Float = ((f * 160 + j) % 2 == 0 ? 0.004 : -0.004)
+                room160[j] = Int16(v * 32767.0)
+            }
+            roomProc.pushRemote(pcm: silent160)
+            let (_, vu) = roomProc.processMic(pcm: room160)
+            if vu > roomMaxVu { roomMaxVu = vu }
+        }
+        guard roomMaxVu == 0.0 else {
+            fputs("Self-test failed: DualTrackAudioProcessor false-triggered VU in quiet room (maxVu=\(roomMaxVu))\n", stderr)
             return false
         }
 

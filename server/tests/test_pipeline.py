@@ -869,10 +869,11 @@ def test_disk_persisted_native_recording_result_lifecycle(tmp_path: Path, monkey
     session_id = "rec_disk_result_01"
     session_dir = tmp_path / "recordings" / session_id
     session_dir.mkdir(parents=True, exist_ok=True)
-    voice = _synth_voice(5.0, f0_hz=160.0, formant_hz=1000.0, amplitude=0.26)
-    write_wav_float32(session_dir / "mic.wav", voice)
-    write_wav_float32(session_dir / "remote.wav", voice)
-    write_wav_float32(session_dir / "mixed.wav", voice)
+    mic_voice = _synth_voice(5.0, f0_hz=160.0, formant_hz=1000.0, amplitude=0.26)
+    rem_voice = _synth_voice(5.0, f0_hz=235.0, formant_hz=1550.0, amplitude=0.24)
+    write_wav_float32(session_dir / "mic.wav", mic_voice)
+    write_wav_float32(session_dir / "remote.wav", rem_voice)
+    write_wav_float32(session_dir / "mixed.wav", (mic_voice + rem_voice) * 0.5)
 
     def fake_transcribe(wav_path: str | Path, language: str = "zh", **_kwargs):
         name = Path(wav_path).name
@@ -1292,6 +1293,59 @@ def test_low_gain_mic_normalization_and_snr_adaptive_vad() -> None:
     _, g_hiss = normalize_low_gain_speech(flat_hiss, sr=SAMPLE_RATE)
     assert g_hiss == 1.0
     assert detect_speech_activity(flat_hiss, sr=SAMPLE_RATE) is False
+
+
+def test_suppress_echo_before_normalization_handles_low_gain_echo_and_lag_jump() -> None:
+    from app.audio_utils import filter_echo_segments, normalize_low_gain_speech, suppress_acoustic_echo_bleed
+
+    # 1. Replicate 18:16 profile: 4s of 1% speaker echo (lag 40ms) + 2s of quiet uncorrelated user speech (rms ~0.003)
+    rng = np.random.default_rng(7)
+    rem_voice = _synth_voice(4.0, f0_hz=135.0, formant_hz=880.0, amplitude=0.28)
+    rem_track = np.concatenate([rem_voice, np.zeros(SAMPLE_RATE * 3, dtype=np.float32)])
+    mic_track = rng.normal(0.0, 0.00005, size=rem_track.size).astype(np.float32)
+    lag1 = int(SAMPLE_RATE * 0.04)
+    mic_track[lag1 : lag1 + rem_voice.size] += rem_voice * 0.012  # tiny 1.2% speaker echo!
+    # Add genuine quiet user speech at 4.5s..6.5s (while remote is silent)
+    user_voice = _synth_voice(2.0, f0_hz=175.0, formant_hz=1250.0, amplitude=0.010)
+    mic_track[int(SAMPLE_RATE * 4.5) : int(SAMPLE_RATE * 6.5)] += user_voice
+
+    cleaned, muted_sec = suppress_acoustic_echo_bleed(mic_track, rem_track, sr=SAMPLE_RATE)
+    assert muted_sec >= 1.2
+    # Echo span [0.2..3.8s] must be crushed BEFORE normalize_low_gain_speech runs!
+    echo_rms_after = float(np.sqrt(np.mean(cleaned[int(SAMPLE_RATE * 0.2) : int(SAMPLE_RATE * 3.8)] ** 2)))
+    user_rms_after = float(np.sqrt(np.mean(cleaned[int(SAMPLE_RATE * 4.6) : int(SAMPLE_RATE * 6.4)] ** 2)))
+    assert echo_rms_after < 0.00025
+    assert user_rms_after >= 0.0020
+    # After normalization, user speech is strong while echo remains dead silent
+    norm_clean, gain = normalize_low_gain_speech(cleaned, sr=SAMPLE_RATE)
+    assert gain > 3.0
+    assert float(np.sqrt(np.mean(norm_clean[int(SAMPLE_RATE * 0.2) : int(SAMPLE_RATE * 3.8)] ** 2))) < 0.003
+    assert float(np.sqrt(np.mean(norm_clean[int(SAMPLE_RATE * 4.6) : int(SAMPLE_RATE * 6.4)] ** 2))) >= 0.03
+
+    # 2. Replicate 22:00 profile: loud speaker echo with mid-recording lag jump (38ms -> 93ms), user silent
+    rem_long = _synth_voice(6.0, f0_hz=145.0, formant_hz=920.0, amplitude=0.25)
+    mic_jump = np.zeros_like(rem_long)
+    l_a = int(SAMPLE_RATE * 0.038)
+    l_b = int(SAMPLE_RATE * 0.093)
+    mid = SAMPLE_RATE * 3
+    mic_jump[l_a:mid] = rem_long[: mid - l_a] * 0.35
+    mic_jump[mid + l_b :] = rem_long[mid : rem_long.size - l_b] * 0.35
+    cleaned_jump, muted_jump = suppress_acoustic_echo_bleed(mic_jump, rem_long, sr=SAMPLE_RATE)
+    assert muted_jump >= 2.0
+    assert detect_speech_activity(cleaned_jump, sr=SAMPLE_RATE) is False
+
+    # 3. Negative: headphone / isolated mic (uncorrelated voices) must auto-bypass (muted=0.0)
+    hp_rem = _synth_voice(4.0, f0_hz=120.0, formant_hz=800.0, amplitude=0.25)
+    hp_mic = _synth_voice(4.0, f0_hz=230.0, formant_hz=1650.0, amplitude=0.22)
+    _, muted_hp = suppress_acoustic_echo_bleed(hp_mic, hp_rem, sr=SAMPLE_RATE)
+    assert muted_hp == 0.0
+
+    # 4. filter_echo_segments Case 5: waveform xcorr drops speaker echo even when ASR text differs
+    mic_segs = [{"start": 0.2, "end": 2.8, "text": "听不清的回声乱码", "speaker": "我"}]
+    rem_segs = [{"start": 0.1, "end": 2.9, "text": "完全不同转写文本", "speaker": "参会人 A"}]
+    kept, dropped = filter_echo_segments(mic_segs, rem_segs, mic_jump, rem_long, sr=SAMPLE_RATE)
+    assert dropped == 1
+    assert kept == []
 
 
 

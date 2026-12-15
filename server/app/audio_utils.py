@@ -521,73 +521,156 @@ def suppress_acoustic_echo_bleed(
 ) -> tuple[np.ndarray, float]:
     """
     Adaptive pre-ASR acoustic echo gate for loudspeaker meetings (no headphones).
-    Estimates room speaker-to-mic lag & coupling ratio automatically.
-    - When user wears headphones (envelope correlation < 0.35), returns mic_samples untouched.
-    - When Mac speakers bleed into mic, smoothly attenuates frames fully explained by speaker echo
+    Combines sliding 0.5s FFT waveform normalized cross-correlation ([-20ms .. +250ms],
+    handling mid-meeting lag jumps and low-gain echo down to k_echo=0.002) with 50ms envelope correlation.
+    - When user wears headphones (no waveform/envelope correlation), returns mic_samples untouched.
+    - When Mac/Win speakers bleed into mic, smoothly zeroes echo frames BEFORE any low-gain normalization
       while preserving genuine user speech & loud double-talk.
     Returns (cleaned_mic_samples, muted_echo_seconds).
     """
     n = min(mic_samples.size, remote_samples.size)
-    if n < sr:
+    if n < max(1, sr // 2):
         return mic_samples, 0.0
 
     frame_len = max(1, int(sr * 0.05))  # 50ms
     nf = n // frame_len
-    if nf < 20:
+    if nf < 10:
         return mic_samples, 0.0
 
-    m_env = np.sqrt(np.mean(mic_samples[: nf * frame_len].reshape(nf, frame_len) ** 2, axis=1))
-    r_env = np.sqrt(np.mean(remote_samples[: nf * frame_len].reshape(nf, frame_len) ** 2, axis=1))
+    m_trim = mic_samples[: nf * frame_len]
+    r_trim = remote_samples[: nf * frame_len]
+    m_env = np.sqrt(np.mean(m_trim.reshape(nf, frame_len) ** 2, axis=1))
+    r_env = np.sqrt(np.mean(r_trim.reshape(nf, frame_len) ** 2, axis=1))
 
-    # Find acoustic lag in [-100ms .. +400ms]
-    best_corr = -1.0
-    best_lag = 0
+    # 1. Sliding 0.5s window FFT waveform normalized cross-correlation over [-20ms .. +250ms]
+    win_f = 10   # 500ms
+    step_f = 5   # 250ms hop
+    min_lag = -int(sr * 0.02)
+    max_lag = int(sr * 0.25)
+
+    frame_wave_corr = np.zeros(nf, dtype=np.float32)
+    frame_lag_s = np.full(nf, -1, dtype=np.int32)
+    high_corr_lags: list[int] = []
+    high_corr_ratios: list[float] = []
+    rem_active_wins = 0
+    high_corr_wins = 0
+
+    for sf in range(0, max(1, nf - win_f + 1), step_f):
+        ef = min(nf, sf + win_f)
+        if ef - sf < 6:
+            continue
+        mw = m_trim[sf * frame_len : ef * frame_len]
+        rw = r_trim[sf * frame_len : ef * frame_len]
+        r_rms = float(np.sqrt(np.mean(rw**2)))
+        m_rms = float(np.sqrt(np.mean(mw**2)))
+        if r_rms < 0.005:
+            continue
+        rem_active_wins += 1
+        if m_rms < 0.00015:
+            continue
+        m0 = mw - float(np.mean(mw))
+        r0 = rw - float(np.mean(rw))
+        denom = float(np.linalg.norm(m0) * np.linalg.norm(r0)) + 1e-12
+        nfft = 1 << (mw.size * 2 - 1).bit_length()
+        xc = np.fft.irfft(np.fft.rfft(m0, nfft) * np.conj(np.fft.rfft(r0, nfft)), nfft)
+        pos_part = xc[: max_lag + 1]
+        neg_part = xc[min_lag:] if min_lag < 0 else np.zeros(0, dtype=np.float32)
+        all_xc = np.concatenate([neg_part, pos_part]) / denom
+        bi = int(np.argmax(np.abs(all_xc)))
+        bc = float(abs(all_xc[bi]))
+        blag = bi + min_lag
+
+        frame_wave_corr[sf:ef] = np.maximum(frame_wave_corr[sf:ef], bc)
+        if bc >= 0.30:
+            high_corr_wins += 1
+            high_corr_lags.append(blag)
+            high_corr_ratios.append(m_rms / max(r_rms, 1e-5))
+            frame_lag_s[sf:ef] = blag
+
+    # 2. Envelope correlation over [-100ms .. +400ms]
+    best_env_corr = -1.0
+    best_env_lag_f = 0
     for lag in range(-2, 9):
+        if nf - abs(lag) < 12:
+            continue
         if lag >= 0:
             a, b = r_env[: nf - lag], m_env[lag:]
         else:
             a, b = r_env[-lag:], m_env[: nf + lag]
-        mask = a > 0.015
-        if int(np.sum(mask)) > 15:
+        mask = a > 0.008
+        if int(np.sum(mask)) >= 8:
             a_sub, b_sub = a[mask], b[mask]
             if float(np.std(a_sub)) > 1e-6 and float(np.std(b_sub)) > 1e-6:
                 c = float(np.corrcoef(a_sub, b_sub)[0, 1])
-                if c > best_corr:
-                    best_corr, best_lag = c, lag
+                if c > best_env_corr:
+                    best_env_corr, best_env_lag_f = c, lag
 
-    # Headphone / isolated mic auto-bypass
-    if best_corr < 0.35:
-        return mic_samples, 0.0
-
-    r_aligned = np.zeros_like(r_env)
-    if best_lag >= 0:
-        r_aligned[best_lag:] = r_env[: nf - best_lag]
-    else:
-        r_aligned[: nf + best_lag] = r_env[-best_lag:]
-
-    # Dilate +/- 100ms to cover room reverb tail
-    r_dilated = np.maximum.reduce([np.roll(r_aligned, k) for k in (-2, -1, 0, 1, 2)])
-    r_dilated[:2] = r_aligned[:2]
-    r_dilated[-2:] = r_aligned[-2:]
-
-    rem_strong = r_aligned > 0.020
-    if int(np.sum(rem_strong)) < 15:
-        return mic_samples, 0.0
-
-    k_echo = float(
-        np.percentile(m_env[rem_strong] / np.maximum(1e-5, r_aligned[rem_strong]), 50)
+    wave_echo_frac = (high_corr_wins / float(rem_active_wins)) if rem_active_wins > 0 else 0.0
+    max_wave_corr = float(np.max(frame_wave_corr)) if frame_wave_corr.size > 0 else 0.0
+    has_speaker_echo = (
+        (best_env_corr >= 0.35 and max_wave_corr >= 0.20)
+        or (high_corr_wins >= 2 and wave_echo_frac >= 0.12)
+        or (high_corr_wins >= 1 and rem_active_wins <= 5 and max_wave_corr >= 0.38)
     )
-    k_echo = min(1.0, max(0.06, k_echo))
+    # Headphone / isolated mic auto-bypass
+    if not has_speaker_echo:
+        return mic_samples, 0.0
+
+    # 3. Propagate nearest valid lag per frame (handles mid-recording lag jumps cleanly)
+    default_lag_f = (
+        int(round(float(np.median(high_corr_lags)) / float(frame_len)))
+        if high_corr_lags
+        else best_env_lag_f
+    )
+    local_lag_f = np.full(nf, default_lag_f, dtype=np.int32)
+    last_valid = default_lag_f
+    for i in range(nf):
+        if frame_lag_s[i] >= 0:
+            last_valid = int(round(frame_lag_s[i] / float(frame_len)))
+        local_lag_f[i] = last_valid
+
+    # Build locally-aligned & reverb-dilated remote envelope ([-100ms .. +200ms] around local lag)
+    r_aligned = np.zeros(nf, dtype=np.float32)
+    r_dilated = np.zeros(nf, dtype=np.float32)
+    for i in range(nf):
+        base = i - int(local_lag_f[i])
+        if 0 <= base < nf:
+            r_aligned[i] = r_env[base]
+        lo = max(0, base - 2)
+        hi = min(nf, base + 5)
+        if hi > lo:
+            r_dilated[i] = float(np.max(r_env[lo:hi]))
+
+    # Estimate coupling ratio down to 0.002 so low-gain echoes (like 1% bleed) are caught BEFORE AGC/normalization
+    if high_corr_ratios:
+        k_echo = float(np.percentile(high_corr_ratios, 60))
+    else:
+        rem_strong = r_aligned > 0.012
+        if int(np.sum(rem_strong)) < 8:
+            return mic_samples, 0.0
+        k_echo = float(
+            np.percentile(m_env[rem_strong] / np.maximum(1e-5, r_aligned[rem_strong]), 50)
+        )
+    k_echo = min(1.2, max(0.002, k_echo))
 
     expected_echo = r_dilated * k_echo
-    is_echo = (r_dilated > 0.012) & (m_env <= expected_echo * 1.65)
+    is_wave_echo = (frame_wave_corr >= 0.30) & (r_dilated > 0.004) & ~(
+        (frame_wave_corr < 0.45) & (m_env > np.maximum(0.03, expected_echo * 3.0))
+    )
+    is_env_echo = (r_dilated > 0.008) & (m_env <= expected_echo * 1.95) & ~(
+        (frame_wave_corr < 0.18) & (m_env > expected_echo * 2.2)
+    )
+    is_echo = is_wave_echo | is_env_echo
 
-    # Close isolated 1-frame gaps inside echo spans to prevent choppy fragments
-    if nf >= 3:
+    # Close isolated 1-2 frame gaps inside echo spans to prevent choppy whisper fragments
+    if nf >= 4:
         is_echo[1:-1] = is_echo[1:-1] | (is_echo[:-2] & is_echo[2:])
+        is_echo[2:-2] = is_echo[2:-2] | (is_echo[:-4] & is_echo[4:])
 
-    muted_sec = float(np.sum(is_echo & (m_env > 0.008))) * 0.05
-    if muted_sec < 0.3:
+    mic_floor = float(np.percentile(m_env, 15))
+    active_thresh = max(0.0002, min(0.006, mic_floor * 2.0))
+    muted_sec = float(np.sum(is_echo & (m_env > active_thresh))) * 0.05
+    if muted_sec < 0.2:
         return mic_samples, 0.0
 
     # Build smooth per-sample gain envelope (25ms fade)
@@ -600,6 +683,47 @@ def suppress_acoustic_echo_bleed(
     cleaned = mic_samples.copy()
     cleaned[: nf * frame_len] *= sample_gain
     return cleaned, round(muted_sec, 1)
+
+
+def _local_wave_corr(
+    mic_samples: np.ndarray,
+    remote_samples: np.ndarray,
+    start: float,
+    end: float,
+    sr: int = SAMPLE_RATE,
+) -> float:
+    """Compute max normalized FFT waveform cross-correlation between mic and remote in [start, end] over [-20ms..+250ms]."""
+    s_idx = max(0, int(start * sr))
+    e_idx = min(min(mic_samples.size, remote_samples.size), int(end * sr))
+    if e_idx - s_idx < int(sr * 0.25):
+        return 0.0
+    mw = mic_samples[s_idx:e_idx]
+    rw = remote_samples[s_idx:e_idx]
+    if float(np.sqrt(np.mean(rw**2))) < 0.004 or float(np.sqrt(np.mean(mw**2))) < 0.00015:
+        return 0.0
+    # Evaluate in 1.0s sub-windows so even a brief lag shift inside a long segment is detected
+    win = int(sr * 1.0)
+    min_lag = -int(sr * 0.02)
+    max_lag = int(sr * 0.25)
+    best = 0.0
+    for off in range(0, mw.size, max(1, win // 2)):
+        sub_m = mw[off : min(mw.size, off + win)]
+        sub_r = rw[off : min(rw.size, off + win)]
+        if sub_m.size < int(sr * 0.25):
+            continue
+        m0 = sub_m - float(np.mean(sub_m))
+        r0 = sub_r - float(np.mean(sub_r))
+        denom = float(np.linalg.norm(m0) * np.linalg.norm(r0)) + 1e-12
+        nfft = 1 << (sub_m.size * 2 - 1).bit_length()
+        xc = np.fft.irfft(np.fft.rfft(m0, nfft) * np.conj(np.fft.rfft(r0, nfft)), nfft)
+        pos_part = xc[: min(max_lag + 1, nfft)]
+        neg_part = xc[min_lag:] if min_lag < 0 else np.zeros(0, dtype=np.float32)
+        c = float(np.max(np.abs(np.concatenate([neg_part, pos_part])))) / denom
+        if c > best:
+            best = c
+        if off + win >= mw.size:
+            break
+    return best
 
 
 def _local_envelope_corr(
@@ -699,6 +823,11 @@ def filter_echo_segments(
         # Case 4: Strong local acoustic envelope correlation + remote clearly dominates mic
         if not is_echo and overlapping_remote_norms and r_rms_local > max(0.015, m_rms * 1.35):
             if _local_envelope_corr(mic_samples, remote_samples, m_start, m_end, sr=sr) >= 0.55:
+                is_echo = True
+
+        # Case 5: Direct waveform cross-correlation confirms speaker echo even when ASR text differs or AGC boosted echo
+        if not is_echo and overlapping_remote_norms and r_rms_local > 0.005 and m_rms <= r_rms_local * 1.15:
+            if _local_wave_corr(mic_samples, remote_samples, m_start, m_end, sr=sr) >= 0.32:
                 is_echo = True
 
         if is_echo:

@@ -20,7 +20,14 @@ from pydantic import BaseModel, Field
 # Ensure cloud server never recursively calls itself on LLM error
 os.environ["MEETING_SCRIBE_DISABLE_CLOUD_ANALYZE"] = "1"
 
-from analyzer import analyze_meeting, compute_speaker_stats, get_llm_config_status  # noqa: E402
+from analyzer import (  # noqa: E402
+    CustomSummaryError,
+    analyze_meeting,
+    compute_speaker_stats,
+    generate_custom_summary,
+    get_llm_config_status,
+    validate_custom_summary_input,
+)
 from telemetry import check_admin_token, telemetry_store  # noqa: E402
 
 app = FastAPI(title="Meeting Scribe Cloud Hub", version="0.4.0")
@@ -37,8 +44,11 @@ RELEASES_DIR = Path(os.getenv("MEETING_SCRIBE_RELEASES_DIR", "/opt/meeting-scrib
 ADMIN_DASHBOARD_HTML = Path(__file__).resolve().parent / "admin" / "telemetry.html"
 ACCESS_CODE = os.getenv("MEETING_SCRIBE_ACCESS_CODE", "").strip()
 RATE_LIMIT_PER_MIN = int(os.getenv("MEETING_SCRIBE_RATE_LIMIT_PER_MIN", "20"))
+CUSTOM_SUMMARY_RATE_LIMIT_PER_MIN = int(os.getenv("MEETING_SCRIBE_CUSTOM_SUMMARY_RATE_LIMIT_PER_MIN", "6"))
+CUSTOM_SUMMARY_MAX_BODY_BYTES = 2 * 1024 * 1024
 TELEMETRY_RATE_LIMIT_PER_MIN = int(os.getenv("MEETING_SCRIBE_TELEMETRY_RATE_LIMIT_PER_MIN", "120"))
 _rate_buckets: dict[str, list[float]] = defaultdict(list)
+_custom_summary_buckets: dict[str, list[float]] = defaultdict(list)
 _telemetry_rate_buckets: dict[str, list[float]] = defaultdict(list)
 
 
@@ -101,6 +111,30 @@ class AnalyzeRequest(BaseModel):
     llmConfig: dict[str, str] | None = None
 
 
+class CustomSummaryRequest(BaseModel):
+    title: str = Field(default="未命名录音", max_length=200)
+    duration: float = 0.0
+    recordedAt: str = Field(default="", max_length=64)
+    segments: list[dict[str, Any]] = Field(default_factory=list)
+    templateName: str = Field(default="", max_length=80)
+    templatePrompt: str = Field(default="", max_length=20000)
+
+
+def _enforce_custom_summary_limit(request: Request) -> None:
+    """Stricter per-IP budget than /api/analyze: free-form prompts are pricier and easier to abuse."""
+    ip = _client_ip(request)
+    now = time.monotonic()
+    bucket = [t for t in _custom_summary_buckets[ip] if now - t < 60.0]
+    if len(bucket) >= CUSTOM_SUMMARY_RATE_LIMIT_PER_MIN:
+        raise HTTPException(status_code=429, detail="生成太频繁了，请稍等 1 分钟再试")
+    bucket.append(now)
+    _custom_summary_buckets[ip] = bucket
+    if len(_custom_summary_buckets) > 500:
+        stale = [k for k, v in _custom_summary_buckets.items() if not v or now - v[-1] > 120.0]
+        for k in stale:
+            _custom_summary_buckets.pop(k, None)
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     llm_status = get_llm_config_status()
@@ -137,6 +171,39 @@ async def analyze(request: Request, payload: AnalyzeRequest) -> dict[str, Any]:
         "speakerStats": stats,
         "analysis": analysis,
     }
+
+
+@app.post("/api/custom-summary")
+async def custom_summary(request: Request, payload: CustomSummaryRequest) -> dict[str, Any]:
+    """Profession-template summary via the shared DeepSeek key.
+
+    Client-supplied LLM endpoints are intentionally NOT accepted here (no SSRF / key relay);
+    the server key is never echoed back and errors never include upstream response bodies.
+    """
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > CUSTOM_SUMMARY_MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="单次提交的逐字稿过大")
+    _enforce_guard(request)
+    problem = validate_custom_summary_input(payload.templatePrompt, payload.segments, payload.templateName)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    _enforce_custom_summary_limit(request)
+    try:
+        result = await generate_custom_summary(
+            title=payload.title,
+            segments=payload.segments,
+            duration=payload.duration,
+            template_prompt=payload.templatePrompt.strip(),
+            template_name=payload.templateName.strip(),
+            recorded_at=payload.recordedAt.strip(),
+            llm_config=None,
+        )
+    except CustomSummaryError:
+        raise HTTPException(status_code=503, detail="云端 AI 服务繁忙，请稍后重试")
+    provider = str(result.get("provider") or "")
+    if provider.startswith("llm:"):
+        provider = "cloud:" + provider.split(":", 1)[1]
+    return {"content": result.get("content", ""), "provider": provider or "cloud", "templateName": payload.templateName.strip()}
 
 
 @app.post("/api/cloud-transcribe")

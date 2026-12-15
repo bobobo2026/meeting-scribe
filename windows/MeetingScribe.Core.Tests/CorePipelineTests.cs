@@ -221,7 +221,94 @@ public class CorePipelineTests
         }
         Assert.True(roomGain <= 1.1f, $"AGC should not amplify steady room noise, got gain={roomGain}");
 
-        Assert.True(AudioMeterMath.RmsToMeterLevel(0.003f) >= 0.1f);
-        Assert.Equal(0f, AudioMeterMath.RmsToMeterLevel(0.0001f));
+        Assert.True(AudioMeterMath.RmsToMeterLevel(0.015f) >= 0.2f);
+        Assert.Equal(0f, AudioMeterMath.RmsToMeterLevel(0.001f));
+    }
+
+    [Fact]
+    public void DualTrackProcessorSuppressesSpeakerEchoAndPreservesDoubleTalk()
+    {
+        var proc = new DualTrackAudioProcessor(dualMode: true);
+        const int lagSamples = 640; // 40ms acoustic lag
+        var remSig = new short[32000];
+        for (var i = 0; i < remSig.Length; i++)
+        {
+            var t = i / 16000.0f;
+            var env = 0.5f + 0.5f * MathF.Sin(2.0f * MathF.PI * 3.1f * t);
+            var v = env * (0.14f * MathF.Sin(2.0f * MathF.PI * 260.0f * t)
+                + 0.11f * MathF.Sin(2.0f * MathF.PI * 730.0f * t)
+                + 0.08f * MathF.Sin(2.0f * MathF.PI * 1490.0f * t));
+            remSig[i] = (short)(Math.Clamp(v, -1f, 1f) * 32767f);
+        }
+        var echoMic = new short[32000];
+        for (var i = lagSamples; i < echoMic.Length; i++)
+        {
+            echoMic[i] = (short)(remSig[i - lagSamples] * 0.18f);
+        }
+
+        // Negative 1: speaker echo only (user silent) -> VU stays silent and echo RMS is crushed
+        var echoActiveFrames = 0;
+        double echoTailSq = 0;
+        var echoTailN = 0;
+        for (var f = 0; f < 200; f++)
+        {
+            var s = f * 160;
+            proc.PushRemote(remSig.AsSpan(s, 160));
+            var (outPcm, vu) = proc.ProcessMic(echoMic.AsSpan(s, 160));
+            if (f >= 40)
+            {
+                if (vu > 0.08f) echoActiveFrames++;
+                foreach (var x in outPcm) { var fv = x / 32768.0; echoTailSq += fv * fv; echoTailN++; }
+            }
+        }
+        var echoOutRms = Math.Sqrt(echoTailSq / Math.Max(1, echoTailN));
+        Assert.True(echoActiveFrames <= 3, $"Speaker echo falsely triggered VU in {echoActiveFrames} frames");
+        Assert.True(echoOutRms < 0.005, $"Speaker echo not suppressed: outRms={echoOutRms}");
+
+        // Positive: simultaneous double-talk breaks through cleanly
+        var dtActiveFrames = 0;
+        double dtOutSq = 0;
+        var dtOutN = 0;
+        for (var f = 0; f < 100; f++)
+        {
+            var s = f * 160;
+            var mChunk = new short[160];
+            for (var j = 0; j < 160; j++)
+            {
+                var idx = s + j;
+                var t = idx / 16000.0f;
+                var echoPart = idx >= lagSamples ? remSig[idx - lagSamples] / 32768.0f * 0.18f : 0f;
+                var nearVoice = 0.22f * MathF.Sin(2.0f * MathF.PI * 410.0f * t + 0.7f)
+                    + 0.12f * MathF.Sin(2.0f * MathF.PI * 980.0f * t);
+                mChunk[j] = (short)(Math.Clamp(echoPart + nearVoice, -1f, 1f) * 32767f);
+            }
+            proc.PushRemote(remSig.AsSpan(s, 160));
+            var (outPcm, vu) = proc.ProcessMic(mChunk);
+            if (f >= 15)
+            {
+                if (vu > 0.25f) dtActiveFrames++;
+                foreach (var x in outPcm) { var fv = x / 32768.0; dtOutSq += fv * fv; dtOutN++; }
+            }
+        }
+        var dtOutRms = Math.Sqrt(dtOutSq / Math.Max(1, dtOutN));
+        Assert.True(dtActiveFrames >= 50, $"Double-talk suppressed: dtActiveFrames={dtActiveFrames}");
+        Assert.True(dtOutRms >= 0.08, $"Double-talk output too weak: dtOutRms={dtOutRms}");
+
+        // Negative 2: quiet room steady ambient noise stays VU=0
+        var roomProc = new DualTrackAudioProcessor(dualMode: true);
+        var silent160 = new short[160];
+        var roomMaxVu = 0f;
+        for (var f = 0; f < 60; f++)
+        {
+            var room160 = new short[160];
+            for (var j = 0; j < 160; j++)
+            {
+                room160[j] = (short)(((f * 160 + j) % 2 == 0 ? 0.004f : -0.004f) * 32767f);
+            }
+            roomProc.PushRemote(silent160);
+            var (_, vu) = roomProc.ProcessMic(room160);
+            roomMaxVu = MathF.Max(roomMaxVu, vu);
+        }
+        Assert.Equal(0f, roomMaxVu);
     }
 }

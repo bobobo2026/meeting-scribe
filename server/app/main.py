@@ -31,7 +31,14 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .analyzer import analyze_meeting, compute_speaker_stats, get_llm_config_status
+from .analyzer import (
+    CustomSummaryError,
+    analyze_meeting,
+    compute_speaker_stats,
+    generate_custom_summary,
+    get_llm_config_status,
+    validate_custom_summary_input,
+)
 from .audio_utils import (
     SAMPLE_RATE,
     convert_to_wav16k_mono,
@@ -566,6 +573,16 @@ class ReanalyzeRequest(BaseModel):
     title: str = "腾讯会议纪要"
     duration: float = 0.0
     segments: list[dict[str, Any]] = Field(default_factory=list)
+    llmConfig: dict[str, str] | None = None
+
+
+class CustomSummaryRequest(BaseModel):
+    title: str = Field(default="未命名录音", max_length=200)
+    duration: float = 0.0
+    recordedAt: str = Field(default="", max_length=64)
+    segments: list[dict[str, Any]] = Field(default_factory=list)
+    templateName: str = Field(default="", max_length=80)
+    templatePrompt: str = Field(default="", max_length=20000)
     llmConfig: dict[str, str] | None = None
 
 
@@ -1268,13 +1285,33 @@ async def _transcribe_live_slice_pair(
 
     with tempfile.TemporaryDirectory(prefix="ms_live_batch_", dir=_ensure_tmp_root()) as tmpdir:
         tmp = Path(tmpdir)
+        aligned_rem_for_mic = np.zeros(0, dtype=np.float32)
         if mic_slice.size > int(SAMPLE_RATE * 0.2):
             mic_for_asr = mic_slice
             if use_remote:
-                aligned_rem = await asyncio.to_thread(_read_pcm16_slice, remote_path, mic_cursor, mic_end)
-                if aligned_rem.size >= int(SAMPLE_RATE * 0.2):
+                # Include up to 0.35s lookback before mic_cursor so speaker lag at slice boundary is covered
+                pad_before = min(0.35, mic_cursor)
+                padded_rem = await asyncio.to_thread(
+                    _read_pcm16_slice, remote_path, mic_cursor - pad_before, mic_end
+                )
+                pad_samples = int(round(pad_before * SAMPLE_RATE))
+                if pad_samples > 0 and padded_rem.size > pad_samples:
+                    padded_mic = np.concatenate(
+                        [
+                            await asyncio.to_thread(_read_pcm16_slice, mic_path, mic_cursor - pad_before, mic_cursor),
+                            mic_slice,
+                        ]
+                    )
+                    cleaned_padded, muted = await asyncio.to_thread(
+                        suppress_acoustic_echo_bleed, padded_mic, padded_rem, SAMPLE_RATE
+                    )
+                    mic_for_asr = cleaned_padded[max(0, cleaned_padded.size - mic_slice.size) :]
+                    aligned_rem_for_mic = padded_rem[pad_samples : pad_samples + mic_slice.size]
+                    echo_muted_sec += muted
+                elif padded_rem.size >= int(SAMPLE_RATE * 0.2):
+                    aligned_rem_for_mic = padded_rem[: mic_slice.size]
                     mic_for_asr, muted = await asyncio.to_thread(
-                        suppress_acoustic_echo_bleed, mic_slice, aligned_rem, SAMPLE_RATE
+                        suppress_acoustic_echo_bleed, mic_slice, aligned_rem_for_mic, SAMPLE_RATE
                     )
                     echo_muted_sec += muted
             if detect_speech_activity(mic_for_asr, sr=SAMPLE_RATE):
@@ -1313,6 +1350,22 @@ async def _transcribe_live_slice_pair(
                             "text": str(s["text"]).strip(),
                         }
                     )
+
+        # Also filter any residual echo segments during live streaming before returning to UI
+        if mic_out and remote_out and aligned_rem_for_mic.size >= int(SAMPLE_RATE * 0.2):
+            rel_mic = [
+                {**s, "start": max(0.0, float(s["start"]) - mic_cursor), "end": max(0.0, float(s["end"]) - mic_cursor)}
+                for s in mic_out
+            ]
+            rel_rem = [
+                {**s, "start": max(0.0, float(s["start"]) - mic_cursor), "end": max(0.0, float(s["end"]) - mic_cursor)}
+                for s in remote_out
+            ]
+            filtered_rel, _ = await asyncio.to_thread(
+                filter_echo_segments, rel_mic, rel_rem, mic_slice, aligned_rem_for_mic, SAMPLE_RATE
+            )
+            kept_ids = {s["id"] for s in filtered_rel}
+            mic_out = [s for s in mic_out if s["id"] in kept_ids]
 
     return {
         "micCursorSec": next_mic_cursor,
@@ -1619,6 +1672,14 @@ async def transcribe_live_native(payload: LiveNativeRequest) -> dict[str, Any]:
         return {"segments": []}
 
     samples = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+    if payload.source == "mic":
+        remote_path = session_dir / "remote.wav"
+        if remote_path.is_file():
+            aligned_rem = await asyncio.to_thread(_read_pcm16_slice, remote_path, start_sec, end_sec)
+            if aligned_rem.size >= int(SAMPLE_RATE * 0.2):
+                samples, _ = await asyncio.to_thread(
+                    suppress_acoustic_echo_bleed, samples, aligned_rem, SAMPLE_RATE
+                )
     if not detect_speech_activity(samples, sr=SAMPLE_RATE):
         return {"segments": []}
 
@@ -1784,7 +1845,7 @@ async def _run_wav_tracks_pipeline(
             cleaned_mic, acoustic_echo_sec = await asyncio.to_thread(
                 suppress_acoustic_echo_bleed, mic_samples, remote_samples, sr_mic
             )
-            if acoustic_echo_sec >= 0.5:
+            if acoustic_echo_sec >= 0.2:
                 mic_asr_wav = await asyncio.to_thread(
                     write_wav_float32, Path(aec_tmp) / "mic_clean.wav", cleaned_mic, sr_mic
                 )
@@ -2680,6 +2741,27 @@ async def reanalyze_meeting(payload: ReanalyzeRequest) -> dict[str, Any]:
         "speakerStats": stats,
         "analysis": analysis,
     }
+
+
+@app.post("/api/custom-summary")
+async def custom_summary(payload: CustomSummaryRequest) -> dict[str, Any]:
+    """Generate a profession-template summary (e.g. 教师「家长课后反馈」) without touching the standard minutes."""
+    problem = validate_custom_summary_input(payload.templatePrompt, payload.segments, payload.templateName)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    try:
+        result = await generate_custom_summary(
+            title=payload.title,
+            segments=payload.segments,
+            duration=payload.duration,
+            template_prompt=payload.templatePrompt.strip(),
+            template_name=payload.templateName.strip(),
+            recorded_at=payload.recordedAt.strip(),
+            llm_config=payload.llmConfig,
+        )
+    except CustomSummaryError as exc:
+        raise HTTPException(status_code=503, detail=f"暂时无法生成专属总结：{exc}")
+    return {**result, "templateName": payload.templateName.strip()}
 
 
 @app.exception_handler(Exception)

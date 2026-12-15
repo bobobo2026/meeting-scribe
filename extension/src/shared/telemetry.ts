@@ -19,7 +19,9 @@ export type TelemetryEventName =
   | "export_clicked"
   | "playback_seek"
   | "feedback_submitted"
-  | "bootstrap_failed";
+  | "bootstrap_failed"
+  | "profession_selected"
+  | "custom_summary_generated";
 
 export type TelemetryPlatform = "macos" | "windows" | "chrome" | "web" | "unknown";
 
@@ -77,6 +79,8 @@ const ALLOWED_CLIENT_PROP_KEYS = new Set<string>([
   "rating",
   "tags",
   "note",
+  "profession",
+  "success",
 ]);
 
 function generateAnonymousId(prefix = ""): string {

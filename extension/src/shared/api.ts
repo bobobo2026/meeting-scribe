@@ -1,4 +1,12 @@
 import { computeSpeakerStats, suppressBrowserEcho, mergeDualTrackSegments } from "./merger";
+import {
+  buildCustomSummaryPayload,
+  buildCustomSummaryUserPrompt,
+  buildTranscriptText,
+  CUSTOM_SUMMARY_SYSTEM_PROMPT,
+  normalizeSummaryContent,
+} from "./customSummary";
+import { PROMPT_MAX_CHARS } from "./professions";
 import type {
   AppSettings,
   CaptureMode,
@@ -570,6 +578,185 @@ export async function reanalyzeMeetingRemote(
   };
 }
 
+// ==================== Profession template summary ====================
+
+export interface CustomSummaryResult {
+  content: string;
+  provider: string;
+}
+
+/** Thrown for problems the user can fix (e.g. template too long); never retried on another route. */
+export class CustomSummaryInputError extends Error {}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readErrorDetail(resp: Response): Promise<string> {
+  try {
+    const data = (await resp.json()) as { detail?: unknown };
+    if (typeof data?.detail === "string") return data.detail;
+  } catch {
+    // ignore
+  }
+  return `HTTP ${resp.status}`;
+}
+
+function parseCustomSummaryResponse(data: unknown, fallbackProvider: string): CustomSummaryResult | null {
+  if (!data || typeof data !== "object") return null;
+  const d = data as { content?: unknown; provider?: unknown };
+  const content = typeof d.content === "string" ? normalizeSummaryContent(d.content) : "";
+  if (!content) return null;
+  return { content, provider: typeof d.provider === "string" && d.provider ? d.provider : fallbackProvider };
+}
+
+async function customSummaryViaUserLlm(
+  meeting: MeetingRecord,
+  template: { name: string; prompt: string },
+  settings: AppSettings
+): Promise<CustomSummaryResult> {
+  const payload = buildCustomSummaryPayload(meeting);
+  const url = `${settings.llm.apiBase.replace(/\/$/, "")}/chat/completions`;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (settings.llm.apiKey.trim()) headers.Authorization = `Bearer ${settings.llm.apiKey.trim()}`;
+  const resp = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: settings.llm.model || "deepseek-chat",
+        temperature: 0.4,
+        messages: [
+          { role: "system", content: CUSTOM_SUMMARY_SYSTEM_PROMPT },
+          {
+            role: "user",
+            content: buildCustomSummaryUserPrompt({
+              title: payload.title,
+              recordedAt: payload.recordedAt,
+              durationSec: payload.duration,
+              templateName: template.name,
+              templatePrompt: template.prompt,
+              transcript: buildTranscriptText(meeting.segments),
+            }),
+          },
+        ],
+      }),
+    },
+    120000
+  );
+  if (!resp.ok) throw new Error(`大模型接口返回错误 (${resp.status})`);
+  const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const parsed = parseCustomSummaryResponse(
+    { content: data.choices?.[0]?.message?.content ?? "" },
+    `llm:${settings.llm.model || "deepseek-chat"}`
+  );
+  if (!parsed) throw new Error("大模型没有返回内容");
+  return parsed;
+}
+
+/**
+ * Generates a profession-template summary. Route order (all backward compatible):
+ *   1. Local engine `POST /api/custom-summary` (new engines; uses the user's / saved LLM, then cloud hub)
+ *   2. User's own OpenAI-compatible LLM straight from the browser (older engines / no engine)
+ *   3. Shared cloud hub `POST /api/custom-summary` (DeepSeek proxy; zero setup for old app builds)
+ */
+export async function generateCustomSummaryRemote(
+  meeting: MeetingRecord,
+  template: { name: string; prompt: string },
+  settings: AppSettings
+): Promise<CustomSummaryResult> {
+  const prompt = template.prompt.trim();
+  if (!prompt) throw new CustomSummaryInputError("模板内容为空，请先写下你想要的总结格式。");
+  if (prompt.length > PROMPT_MAX_CHARS) {
+    throw new CustomSummaryInputError(`模板不能超过 ${PROMPT_MAX_CHARS} 字，请精简后再试。`);
+  }
+  if (!meeting.segments.some((s) => String(s.text || "").trim())) {
+    throw new CustomSummaryInputError("这场录音没有可用的逐字稿，无法生成总结。");
+  }
+  const body = JSON.stringify({
+    ...buildCustomSummaryPayload(meeting),
+    templateName: template.name,
+    templatePrompt: prompt,
+  });
+  const reasons: string[] = [];
+
+  // 1) Local engine
+  const health = await checkLocalEngineHealth(settings.localServerUrl);
+  if (health?.status === "ok") {
+    try {
+      const resp = await fetchWithTimeout(
+        `${settings.localServerUrl.replace(/\/$/, "")}/api/custom-summary`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...JSON.parse(body),
+            llmConfig: hasConfiguredLlm(settings) ? settings.llm : null,
+          }),
+        },
+        150000
+      );
+      if (resp.ok) {
+        const parsed = parseCustomSummaryResponse(await resp.json(), "local");
+        if (parsed) return parsed;
+        reasons.push("本机引擎返回空内容");
+      } else if (resp.status === 400 || resp.status === 413 || resp.status === 422) {
+        throw new CustomSummaryInputError(await readErrorDetail(resp));
+      } else if (resp.status !== 404) {
+        reasons.push(await readErrorDetail(resp));
+      }
+    } catch (err) {
+      if (err instanceof CustomSummaryInputError) throw err;
+      reasons.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // 2) User's own LLM key (browser direct)
+  if (hasConfiguredLlm(settings)) {
+    try {
+      return await customSummaryViaUserLlm(meeting, { name: template.name, prompt }, settings);
+    } catch (err) {
+      reasons.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // 3) Shared cloud hub
+  try {
+    const resp = await fetchWithTimeout(
+      `${DEFAULT_CLOUD_HUB_URL}/api/custom-summary`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body },
+      150000
+    );
+    if (resp.ok) {
+      const parsed = parseCustomSummaryResponse(await resp.json(), "cloud");
+      if (parsed) return parsed;
+      reasons.push("云端返回空内容");
+    } else if (resp.status === 400 || resp.status === 413 || resp.status === 422) {
+      throw new CustomSummaryInputError(await readErrorDetail(resp));
+    } else if (resp.status === 429) {
+      throw new Error("生成太频繁了，请稍等 1 分钟再试。");
+    } else {
+      reasons.push(await readErrorDetail(resp));
+    }
+  } catch (err) {
+    if (err instanceof CustomSummaryInputError) throw err;
+    if (err instanceof Error && err.message.startsWith("生成太频繁")) throw err;
+    reasons.push(err instanceof Error ? err.message : String(err));
+  }
+
+  const hint = reasons.find((r) => r && !/^HTTP \d+$/.test(r));
+  throw new Error(
+    `AI 服务暂时不可用${hint ? `（${hint.slice(0, 60)}）` : ""}，请稍后重试，或在「设置 → AI 纪要」配置自己的大模型 Key。`
+  );
+}
+
 export async function fetchVoiceprints(serverUrl: string): Promise<VoiceprintItem[]> {
   const resp = await fetch(`${serverUrl.replace(/\/$/, "")}/api/voiceprints`);
   if (!resp.ok) return [];
@@ -770,6 +957,9 @@ export async function fetchNativeRecordingResult(
       },
       audioUrl: raw.audioUrl || `/api/native-recordings/${sessionId}/audio`,
       nativeSessionId: sessionId,
+      ...(raw.customSummaries && typeof raw.customSummaries === "object"
+        ? { customSummaries: raw.customSummaries }
+        : {}),
     };
   } catch {
     return null;
