@@ -598,6 +598,7 @@
               <p class="set-desc">接入大模型后，纪要摘要、决议与待办会更精准。不配置时使用内置离线分析。</p>
               <div id="llmPresetsRow" class="preset-row">
                 <button type="button" class="preset llm-preset-btn" data-base="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+                <button type="button" class="preset llm-preset-btn" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash">Google AI Studio</button>
                 <button type="button" class="preset llm-preset-btn" data-base="https://dashscope.aliyuncs.com/compatible-mode/v1" data-model="qwen-plus">通义千问</button>
                 <button type="button" class="preset llm-preset-btn" data-base="https://api.moonshot.cn/v1" data-model="moonshot-v1-32k">Kimi</button>
                 <button type="button" class="preset llm-preset-btn" data-base="https://open.bigmodel.cn/api/paas/v4" data-model="glm-4-flash">智谱 GLM</button>
@@ -633,7 +634,7 @@
                   <label class="set-label" for="cfgEngineMode">识别方式</label>
                   <select id="cfgEngineMode" class="set-input">
                     <option value="local">本机识别（免费 · 隐私不出本机）</option>
-                    <option value="cloud">云端识别（OpenAI 兼容接口）</option>
+                    <option value="cloud">云端识别（Google AI Studio / OpenAI 兼容）</option>
                   </select>
                 </div>
                 <div class="set-row stacked">
@@ -642,20 +643,27 @@
                 </div>
               </div>
               <div class="set-subtitle">云端识别（可选）</div>
+              <div id="asrPresetsRow" class="preset-row">
+                <button type="button" class="preset asr-preset-btn" data-base="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" data-model="gemini-2.5-flash">Google AI Studio (Gemini)</button>
+                <button type="button" class="preset asr-preset-btn" data-base="https://api.siliconflow.cn/v1" data-model="FunAudioLLM/SenseVoiceSmall">硅基流动 SenseVoice</button>
+                <button type="button" class="preset asr-preset-btn" data-base="https://api.openai.com/v1" data-model="whisper-1">OpenAI Whisper</button>
+                <button type="button" class="preset asr-preset-btn" data-base="https://api.groq.com/openai/v1" data-model="whisper-large-v3-turbo">Groq Whisper</button>
+              </div>
               <div class="set-group">
                 <div class="set-row stacked">
                   <label class="set-label" for="cfgAsrBase">接口地址</label>
-                  <input id="cfgAsrBase" type="text" class="set-input" placeholder="https://api.siliconflow.cn/v1" />
+                  <input id="cfgAsrBase" type="text" class="set-input" placeholder="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" />
                 </div>
                 <div class="set-row stacked">
                   <label class="set-label" for="cfgAsrKey">API Key</label>
-                  <input id="cfgAsrKey" type="password" class="set-input" placeholder="sk-..." />
+                  <input id="cfgAsrKey" type="password" class="set-input" placeholder="AIza... 或 sk-..." />
                 </div>
                 <div class="set-row stacked">
                   <label class="set-label" for="cfgAsrModel">模型</label>
-                  <input id="cfgAsrModel" type="text" class="set-input" placeholder="FunAudioLLM/SenseVoiceSmall" />
+                  <input id="cfgAsrModel" type="text" class="set-input" placeholder="gemini-2.5-flash 或 FunAudioLLM/SenseVoiceSmall" />
                 </div>
               </div>
+              <div class="set-tip">支持 Google AI Studio（填入 AI Studio Key 即可消耗免费额度或赠金转写，支持 /v1beta/openai/chat/completions 与原生 Gemini 接口）以及 OpenAI 兼容语音接口，自动跳过静音段以节省用量。</div>
             </div>
 
             <!-- About -->

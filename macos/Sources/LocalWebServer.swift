@@ -89,13 +89,31 @@ final class LocalWebServer {
                 return
             }
 
+            let remoteDate: Date? = {
+                guard let lastModRaw = http.value(forHTTPHeaderField: "Last-Modified") else { return nil }
+                return Self.parseHTTPDate(lastModRaw)
+            }()
+            if let remoteDate, let bundled = self.bundledWebDir {
+                let bundledStudio = bundled.appendingPathComponent("studio.html")
+                if let bundledDate = (try? FileManager.default.attributesOfItem(atPath: bundledStudio.path)[.modificationDate] as? Date),
+                   remoteDate <= bundledDate {
+                    session.finishTasksAndInvalidate()
+                    finishOnce(false)
+                    return
+                }
+            }
+
             let htmlChanged = (previousHtmlData == nil) || (previousHtmlData != data)
             let assetRelPaths = Self.extractRelativeAssets(from: html)
             let fm = FileManager.default
             let stageDir = fm.temporaryDirectory.appendingPathComponent("ms_web_sync_\(UUID().uuidString)", isDirectory: true)
             do {
                 try fm.createDirectory(at: stageDir.appendingPathComponent("assets", isDirectory: true), withIntermediateDirectories: true)
-                try data.write(to: stageDir.appendingPathComponent("studio.html"))
+                let stagedStudio = stageDir.appendingPathComponent("studio.html")
+                try data.write(to: stagedStudio)
+                if let remoteDate {
+                    try? fm.setAttributes([.modificationDate: remoteDate], ofItemAtPath: stagedStudio.path)
+                }
             } catch {
                 try? fm.removeItem(at: stageDir)
                 session.finishTasksAndInvalidate()
@@ -166,6 +184,26 @@ final class LocalWebServer {
                 }
             }
         }.resume()
+    }
+
+    private static func parseHTTPDate(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for fmt in formats {
+            formatter.dateFormat = fmt
+            if let date = formatter.date(from: trimmed) {
+                return date
+            }
+        }
+        return nil
     }
 
     private static func extractRelativeAssets(from html: String) -> [String] {

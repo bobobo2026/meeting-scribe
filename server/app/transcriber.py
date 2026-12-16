@@ -1,17 +1,24 @@
-"""Whisper transcription via local cached MLX model or optional remote OpenAI-compatible ASR."""
+"""Whisper transcription via local cached MLX model or optional remote cloud ASR (OpenAI Whisper / Google AI Studio Gemini)."""
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import gc
+import io
+import json
+import math
 import os
 import platform
 import re
 import sys
 import threading
+import wave
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+import numpy as np
 
 from .audio_utils import (
     detect_speech_activity,
@@ -583,15 +590,359 @@ def transcribe_track_local(
     return cleaned
 
 
-async def transcribe_track_remote(
-    wav_path: str | Path,
-    api_base: str,
+_CHAT_AUDIO_MODEL_PREFIXES = (
+    "gemini-",
+    "models/gemini-",
+    "gpt-4o-audio",
+    "gpt-4o-mini-audio",
+    "qwen-audio",
+    "qwen2-audio",
+    "qwen2.5-omni",
+    "qwen-omni",
+    "glm-4-voice",
+)
+
+_NO_SPEECH_MARKERS = {
+    "无语音",
+    "无有效语音",
+    "没有语音",
+    "静音",
+    "无人说话",
+    "silence",
+    "nospeech",
+    "noaudio",
+    "none",
+    "null",
+    "na",
+}
+
+_TIMESTAMP_LINE_RE = re.compile(
+    r"^\s*\[?\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)\s*(?:[-–—~]\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?))?\s*\]?\s*[:：\-]?\s*(.+)$"
+)
+
+
+def resolve_remote_asr_target(api_base: str, model: str) -> tuple[str, str, str]:
+    """
+    Detect cloud ASR protocol and normalize target URL + model name.
+    Returns (protocol, url, effective_model) where protocol is one of:
+      - 'gemini_native': Google AI Studio native REST (:generateContent)
+      - 'chat_audio':    OpenAI-compatible /chat/completions with input_audio (incl. Google AI Studio OpenAI layer)
+      - 'whisper_audio': OpenAI-compatible /audio/transcriptions multipart upload
+    """
+    raw_base = (api_base or "").strip()
+    raw_model = (model or "").strip()
+    lower_model = raw_model.lower()
+
+    if not raw_base and lower_model.startswith(("gemini-", "models/gemini-")):
+        raw_base = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+    base_no_slash = raw_base.rstrip("/")
+    base_no_query = base_no_slash.split("?", 1)[0].rstrip("/")
+    lower_base = base_no_query.lower()
+
+    is_google_host = "generativelanguage.googleapis.com" in lower_base
+    is_chat_audio_model = any(lower_model.startswith(p) for p in _CHAT_AUDIO_MODEL_PREFIXES)
+
+    # 1) Native Gemini :generateContent endpoint
+    if ":generatecontent" in lower_base:
+        eff_model = raw_model.removeprefix("models/") if raw_model else "gemini-2.5-flash"
+        return "gemini_native", base_no_slash, eff_model
+
+    if is_google_host and "/openai" not in lower_base and not lower_base.endswith("/audio/transcriptions"):
+        eff_model = (raw_model.removeprefix("models/") if raw_model else "") or "gemini-2.5-flash"
+        root = base_no_query
+        if root.lower().endswith("/models"):
+            root = root[: -len("/models")]
+        if not re.search(r"/v\d+(?:alpha|beta\d*)?$", root, re.IGNORECASE):
+            root = root + "/v1beta"
+        return "gemini_native", f"{root}/models/{eff_model}:generateContent", eff_model
+
+    # 2) OpenAI-compatible /chat/completions with input_audio (Google AI Studio OpenAI layer or multimodal proxies)
+    if (
+        lower_base.endswith("/chat/completions")
+        or (is_google_host and "/openai" in lower_base)
+        or (is_chat_audio_model and not lower_base.endswith("/audio/transcriptions"))
+    ):
+        eff_model = raw_model or "gemini-2.5-flash"
+        if lower_base.endswith("/chat/completions"):
+            url = base_no_slash
+        else:
+            url = base_no_slash + "/chat/completions"
+        return "chat_audio", url, eff_model
+
+    # 3) Standard OpenAI-compatible /audio/transcriptions (Whisper / SenseVoice / Groq / SiliconFlow)
+    eff_model = raw_model or "whisper-1"
+    if lower_base.endswith("/audio/transcriptions"):
+        url = base_no_slash
+    else:
+        url = base_no_slash + "/audio/transcriptions"
+    return "whisper_audio", url, eff_model
+
+
+def _encode_wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
+    clipped = np.clip(samples, -1.0, 1.0)
+    pcm = (clipped * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def _parse_timestamp_seconds(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v if math.isfinite(v) and v >= 0.0 else None
+    if not isinstance(value, str):
+        return None
+    s = value.strip().strip("[]()").strip()
+    if not s:
+        return None
+    if s.lower().endswith("s") and ":" not in s:
+        s = s[:-1].strip()
+    try:
+        v = float(s)
+        return v if math.isfinite(v) and v >= 0.0 else None
+    except ValueError:
+        pass
+    parts = s.split(":")
+    if len(parts) in (2, 3):
+        try:
+            nums = [float(p) for p in parts]
+            if any(not math.isfinite(n) or n < 0.0 for n in nums):
+                return None
+            if len(nums) == 2:
+                return nums[0] * 60.0 + nums[1]
+            return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        except ValueError:
+            return None
+    return None
+
+
+def _is_no_speech_placeholder(text: str) -> bool:
+    cleaned = "".join(ch for ch in text.strip().lower() if ch.isalnum())
+    return (not cleaned) or (cleaned in _NO_SPEECH_MARKERS)
+
+
+def _extract_message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _build_multimodal_asr_prompt(
+    language: str,
+    chunk_dur: float,
+    context_hint: str = "",
+) -> str:
+    if language == "zh":
+        lang_rule = "中文语音请输出简体中文并加正确标点；夹杂的英文单词、专业术语或数字请保留原文。"
+    elif language == "en":
+        lang_rule = "Transcribe spoken English accurately with proper punctuation."
+    else:
+        lang_rule = "保留原始 spoken language（中英混合请原样保留）并加正确标点。"
+    lines = [
+        f"请将这段音频（总时长 {chunk_dur:.1f} 秒）逐字转写为带时间戳的文本。",
+        "严格要求：",
+        '1. 只输出合法 JSON 对象，格式为：{"segments":[{"start":0.0,"end":3.5,"text":"..."}]}，不要输出 Markdown 代码块或任何解释。',
+        f"2. start 和 end 是相对于本段音频开头的秒数（范围 0.0 到 {chunk_dur:.1f}），按自然停顿、换气或说话人切换切分为简短句子（每句建议 2~15 秒）。",
+        f"3. {lang_rule}",
+        "4. 必须忠实逐字转写，不要总结、不要翻译、不要编造未说出的内容、不要在 text 中添加“说话人A:”前缀。",
+        '5. 如果音频中只有静音、呼吸声或背景噪音，没有清晰人声，请返回 {"segments":[]}。',
+    ]
+    hint = context_hint.strip()
+    if hint:
+        lines.append(
+            f"6. 前文上下文（仅供对齐人名、专业术语和语义连贯，严禁重复输出前文内容，只转写本段音频中新说出的话）：「{hint}」"
+        )
+    return "\n".join(lines)
+
+
+def _tail_context_hint(segments: list[dict[str, Any]], max_chars: int = 200) -> str:
+    if not segments:
+        return ""
+    texts: list[str] = []
+    total = 0
+    for seg in reversed(segments[-6:]):
+        t = str(seg.get("text", "")).strip()
+        if not t:
+            continue
+        texts.append(t)
+        total += len(t)
+        if total >= max_chars:
+            break
+    joined = " ".join(reversed(texts))
+    return joined[-max_chars:].strip()
+
+
+def _parse_llm_asr_segments(raw_content: Any, chunk_dur: float) -> list[dict[str, Any]]:
+    text = _extract_message_text(raw_content)
+    if not text:
+        return []
+    safe_dur = max(0.5, float(chunk_dur))
+
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s*```$", "", stripped)
+        stripped = stripped.strip()
+
+    parsed: Any = None
+    for candidate in (stripped,):
+        try:
+            parsed = json.loads(candidate)
+            break
+        except json.JSONDecodeError:
+            pass
+    if parsed is None:
+        first_obj, last_obj = stripped.find("{"), stripped.rfind("}")
+        first_arr, last_arr = stripped.find("["), stripped.rfind("]")
+        slices: list[str] = []
+        if first_obj != -1 and last_obj > first_obj:
+            slices.append(stripped[first_obj : last_obj + 1])
+        if first_arr != -1 and last_arr > first_arr:
+            slices.append(stripped[first_arr : last_arr + 1])
+        for cand in slices:
+            try:
+                parsed = json.loads(cand)
+                break
+            except json.JSONDecodeError:
+                continue
+
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(parsed, dict):
+        for key in ("segments", "items", "utterances", "transcript", "results"):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                raw_items = [x for x in val if isinstance(x, dict)]
+                break
+        if not raw_items and isinstance(parsed.get("text"), str):
+            full = parsed["text"].strip()
+            if full and not _is_no_speech_placeholder(full) and not _is_hallucination(full):
+                return [{"start": 0.0, "end": round(safe_dur, 2), "text": full}]
+            return []
+    elif isinstance(parsed, list):
+        raw_items = [x for x in parsed if isinstance(x, dict)]
+
+    if parsed is not None:
+        out: list[dict[str, Any]] = []
+        valid_items: list[tuple[float | None, float | None, str]] = []
+        for item in raw_items:
+            seg_text = str(
+                item.get("text") or item.get("content") or item.get("transcript") or ""
+            ).strip()
+            if not seg_text or _is_no_speech_placeholder(seg_text) or _is_hallucination(seg_text):
+                continue
+            s_val = _parse_timestamp_seconds(
+                item.get("start")
+                if item.get("start") is not None
+                else item.get("start_time", item.get("startTime", item.get("from")))
+            )
+            e_val = _parse_timestamp_seconds(
+                item.get("end")
+                if item.get("end") is not None
+                else item.get("end_time", item.get("endTime", item.get("to")))
+            )
+            valid_items.append((s_val, e_val, seg_text))
+
+        n = len(valid_items)
+        for idx, (s_val, e_val, seg_text) in enumerate(valid_items):
+            if s_val is None:
+                s_val = (safe_dur * idx) / max(1, n)
+            s_val = max(0.0, min(safe_dur, s_val))
+            if e_val is None or e_val <= s_val:
+                next_s = valid_items[idx + 1][0] if idx + 1 < n else None
+                fallback_end = next_s if (next_s is not None and next_s > s_val) else (safe_dur * (idx + 1)) / max(1, n)
+                e_val = max(s_val + 0.3, min(safe_dur, fallback_end))
+            else:
+                e_val = max(s_val + 0.2, min(safe_dur, e_val))
+            out.append({"start": round(s_val, 2), "end": round(e_val, 2), "text": seg_text})
+        return out
+
+    # Fallback 1: timestamped lines like [00:01 - 00:05] 文本 or [00:01] 文本
+    line_hits: list[tuple[float, float | None, str]] = []
+    for line in stripped.splitlines():
+        m = _TIMESTAMP_LINE_RE.match(line)
+        if not m:
+            continue
+        s_t = _parse_timestamp_seconds(m.group(1))
+        e_t = _parse_timestamp_seconds(m.group(2)) if m.group(2) else None
+        seg_text = m.group(3).strip()
+        if s_t is not None and seg_text and not _is_no_speech_placeholder(seg_text) and not _is_hallucination(seg_text):
+            line_hits.append((min(safe_dur, s_t), min(safe_dur, e_t) if e_t is not None else None, seg_text))
+    if line_hits:
+        out = []
+        for idx, (s_t, e_t, seg_text) in enumerate(line_hits):
+            if e_t is None or e_t <= s_t:
+                next_s = line_hits[idx + 1][0] if idx + 1 < len(line_hits) else safe_dur
+                e_t = max(s_t + 0.3, min(safe_dur, next_s))
+            out.append({"start": round(s_t, 2), "end": round(e_t, 2), "text": seg_text})
+        return out
+
+    # Fallback 2: plain transcript text
+    if _is_no_speech_placeholder(stripped) or _is_hallucination(stripped):
+        return []
+    return [{"start": 0.0, "end": round(safe_dur, 2), "text": stripped}]
+
+
+def _format_remote_asr_error(resp: httpx.Response, protocol: str, model: str) -> str:
+    detail = ""
+    try:
+        err_json = resp.json()
+        if isinstance(err_json, dict):
+            err_obj = err_json.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                detail = str(err_obj["message"])
+            elif isinstance(err_obj, str):
+                detail = err_obj
+            elif err_json.get("detail"):
+                detail = str(err_json["detail"])
+        elif isinstance(err_json, list) and err_json and isinstance(err_json[0], dict):
+            err_obj = err_json[0].get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                detail = str(err_obj["message"])
+    except Exception:
+        pass
+    if not detail:
+        detail = (resp.text or "").strip()[:240]
+
+    provider_hint = "Google AI Studio / 云端多模态" if protocol in ("chat_audio", "gemini_native") else "云端 ASR"
+    if resp.status_code in (401, 403):
+        hint = "请检查 API Key 是否正确及项目权限/赠金状态"
+    elif resp.status_code == 404:
+        hint = f"请检查接口地址与模型名「{model}」是否存在（例如 gemini-2.5-flash）"
+    elif resp.status_code == 429:
+        hint = "请求频率或额度已达上限，请稍后重试或切换计费/赠金项目"
+    else:
+        hint = "请检查网络与接口配置"
+    return f"{provider_hint}转写失败 (HTTP {resp.status_code})：{hint}。{detail}".strip()
+
+
+async def _call_remote_whisper_chunk(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
     api_key: str,
-    model: str = "whisper-1",
-    language: str = "zh",
+    model: str,
+    language: str,
+    wav_bytes: bytes,
+    chunk_dur: float,
+    filename: str = "chunk.wav",
 ) -> list[dict[str, Any]]:
-    """Optional cloud ASR via OpenAI-compatible /audio/transcriptions endpoint."""
-    url = api_base.rstrip("/") + "/audio/transcriptions"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     data: dict[str, str] = {
         "model": model,
@@ -600,12 +951,11 @@ async def transcribe_track_remote(
     if language and language != "auto":
         data["language"] = language
 
-    with open(wav_path, "rb") as f:
-        files = {"file": (Path(wav_path).name, f, "audio/wav")}
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.post(url, headers=headers, data=data, files=files)
-            resp.raise_for_status()
-            payload = resp.json()
+    files = {"file": (filename, wav_bytes, "audio/wav")}
+    resp = await client.post(url, headers=headers, data=data, files=files)
+    if resp.status_code >= 400:
+        raise RuntimeError(_format_remote_asr_error(resp, "whisper_audio", model))
+    payload = resp.json()
 
     segments = payload.get("segments")
     if isinstance(segments, list) and segments:
@@ -626,6 +976,247 @@ async def transcribe_track_remote(
     full_text = str(payload.get("text", "")).strip()
     if not full_text or _is_hallucination(full_text):
         return []
+    return [{"start": 0.0, "end": round(max(0.5, chunk_dur), 2), "text": full_text}]
+
+
+async def _call_remote_chat_audio_chunk(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    api_key: str,
+    model: str,
+    language: str,
+    wav_bytes: bytes,
+    chunk_dur: float,
+    context_hint: str = "",
+) -> list[dict[str, Any]]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+    prompt = _build_multimodal_asr_prompt(language, chunk_dur, context_hint=context_hint)
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": b64_audio,
+                            "format": "wav",
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+    resp = await client.post(url, headers=headers, json=body)
+    if resp.status_code == 400 and "response_format" in body:
+        body.pop("response_format", None)
+        resp = await client.post(url, headers=headers, json=body)
+    if resp.status_code >= 400:
+        raise RuntimeError(_format_remote_asr_error(resp, "chat_audio", model))
+    payload = resp.json()
+    choices = payload.get("choices") or []
+    if not choices:
+        return []
+    msg = choices[0].get("message") or {}
+    return _parse_llm_asr_segments(msg.get("content"), chunk_dur)
+
+
+async def _call_remote_gemini_native_chunk(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    api_key: str,
+    model: str,
+    language: str,
+    wav_bytes: bytes,
+    chunk_dur: float,
+    context_hint: str = "",
+) -> list[dict[str, Any]]:
+    headers = {"Content-Type": "application/json"}
+    if api_key and "key=" not in url.lower():
+        headers["x-goog-api-key"] = api_key
+    b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+    prompt = _build_multimodal_asr_prompt(language, chunk_dur, context_hint=context_hint)
+    body: dict[str, Any] = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": prompt},
+                    {
+                        "inline_data": {
+                            "mime_type": "audio/wav",
+                            "data": b64_audio,
+                        }
+                    },
+                ],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = await client.post(url, headers=headers, json=body)
+    if resp.status_code == 400 and "responseMimeType" in body.get("generationConfig", {}):
+        body["generationConfig"].pop("responseMimeType", None)
+        resp = await client.post(url, headers=headers, json=body)
+    if resp.status_code >= 400:
+        raise RuntimeError(_format_remote_asr_error(resp, "gemini_native", model))
+    payload = resp.json()
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        return []
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    return _parse_llm_asr_segments(parts, chunk_dur)
+
+
+async def transcribe_track_remote(
+    wav_path: str | Path,
+    api_base: str,
+    api_key: str,
+    model: str = "whisper-1",
+    language: str = "zh",
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    control_cb: Callable[[], None] | None = None,
+    initial_context: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Cloud ASR via:
+      1. Google AI Studio / OpenAI-compatible multimodal /chat/completions (input_audio)
+      2. Google AI Studio native Gemini REST (:generateContent with inline_data)
+      3. OpenAI-compatible /audio/transcriptions (Whisper / SenseVoice / Groq / SiliconFlow)
+    Automatically skips silence via VAD and chunks long audio so payload sizes stay small and
+    API credits are not wasted on silent sections.
+    """
+    protocol, url, eff_model = resolve_remote_asr_target(api_base, model)
     samples, sr = load_wav_float32(wav_path)
-    dur = round(samples.size / max(1, sr), 2)
-    return [{"start": 0.0, "end": max(0.5, dur), "text": full_text}]
+    total_dur = samples.size / float(max(1, sr))
+    samples, _applied_gain = normalize_low_gain_speech(samples, sr=sr)
+
+    if total_dur <= 0.0 or not detect_speech_activity(samples, sr=sr):
+        if progress_cb:
+            progress_cb(
+                {
+                    "audioProcessedSec": total_dur,
+                    "audioTotalSec": total_dur,
+                    "chunkIndex": 0,
+                    "chunkTotal": 0,
+                    "skippedSilenceSec": round(total_dur, 1),
+                    "segmentsFound": 0,
+                    "latestText": "",
+                }
+            )
+        return []
+
+    is_llm_audio = protocol in ("chat_audio", "gemini_native")
+    regions = extract_speech_regions(
+        samples,
+        sr=sr,
+        min_speech_sec=0.25 if is_llm_audio else 0.15,
+        pad_sec=0.8 if is_llm_audio else 0.45,
+        merge_gap_sec=12.0 if is_llm_audio else 6.0,
+        max_chunk_sec=120.0,
+    )
+    if not regions:
+        if progress_cb:
+            progress_cb(
+                {
+                    "audioProcessedSec": total_dur,
+                    "audioTotalSec": total_dur,
+                    "chunkIndex": 0,
+                    "chunkTotal": 0,
+                    "skippedSilenceSec": round(total_dur, 1),
+                    "segmentsFound": 0,
+                    "latestText": "",
+                }
+            )
+        return []
+
+    active_total = sum(max(0.0, e - s) for s, e in regions)
+    skipped_silence = max(0.0, total_dur - active_total)
+    cleaned: list[dict[str, Any]] = []
+
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        for idx, (reg_start, reg_end) in enumerate(regions):
+            if control_cb:
+                await asyncio.to_thread(control_cb)
+            s_idx = max(0, int(reg_start * sr))
+            e_idx = min(samples.size, int(reg_end * sr))
+            chunk_samples = samples[s_idx:e_idx]
+            if chunk_samples.size < int(sr * 0.1):
+                continue
+            chunk_dur = chunk_samples.size / float(max(1, sr))
+            wav_bytes = _encode_wav_bytes(chunk_samples, sr=sr)
+            context_hint = (
+                (_tail_context_hint(cleaned) or initial_context.strip()[-200:])
+                if is_llm_audio
+                else ""
+            )
+
+            if protocol == "chat_audio":
+                chunk_segs = await _call_remote_chat_audio_chunk(
+                    client,
+                    url=url,
+                    api_key=api_key,
+                    model=eff_model,
+                    language=language,
+                    wav_bytes=wav_bytes,
+                    chunk_dur=chunk_dur,
+                    context_hint=context_hint,
+                )
+            elif protocol == "gemini_native":
+                chunk_segs = await _call_remote_gemini_native_chunk(
+                    client,
+                    url=url,
+                    api_key=api_key,
+                    model=eff_model,
+                    language=language,
+                    wav_bytes=wav_bytes,
+                    chunk_dur=chunk_dur,
+                    context_hint=context_hint,
+                )
+            else:
+                chunk_segs = await _call_remote_whisper_chunk(
+                    client,
+                    url=url,
+                    api_key=api_key,
+                    model=eff_model,
+                    language=language,
+                    wav_bytes=wav_bytes,
+                    chunk_dur=chunk_dur,
+                    filename=f"{Path(wav_path).stem}_{idx}.wav",
+                )
+
+            for seg in chunk_segs:
+                seg_text = str(seg.get("text", "")).strip()
+                if not seg_text or _is_hallucination(seg_text):
+                    continue
+                rel_start = max(0.0, min(chunk_dur, float(seg.get("start", 0.0))))
+                rel_end = max(rel_start + 0.2, min(chunk_dur, float(seg.get("end", rel_start + 0.5))))
+                abs_start = round(reg_start + rel_start, 2)
+                abs_end = round(min(total_dur, max(abs_start + 0.2, reg_start + rel_end)), 2)
+                cleaned.append({"start": abs_start, "end": abs_end, "text": seg_text})
+
+            if progress_cb:
+                progress_cb(
+                    {
+                        "audioProcessedSec": round(reg_end, 1),
+                        "audioTotalSec": round(total_dur, 1),
+                        "chunkIndex": idx + 1,
+                        "chunkTotal": len(regions),
+                        "skippedSilenceSec": round(skipped_silence, 1),
+                        "segmentsFound": len(cleaned),
+                        "latestText": cleaned[-1]["text"] if cleaned else "",
+                    }
+                )
+
+    return cleaned

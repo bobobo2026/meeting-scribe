@@ -457,6 +457,21 @@ def _parse_llm_json(raw_content: str) -> dict[str, Any]:
     return json.loads(content)
 
 
+def _resolve_chat_completions_url(api_base: str) -> str:
+    base = (api_base or "").strip().rstrip("/")
+    lower = base.lower()
+    if lower.endswith("/chat/completions"):
+        return base
+    if "generativelanguage.googleapis.com" in lower and "/openai" not in lower:
+        root = base.split("?", 1)[0].rstrip("/")
+        if root.lower().endswith("/models"):
+            root = root[: -len("/models")]
+        if not re.search(r"/v\d+(?:alpha|beta\d*)?$", root, re.IGNORECASE):
+            root = root + "/v1beta"
+        return root + "/openai/chat/completions"
+    return base + "/chat/completions"
+
+
 async def _call_chat_completion(
     *,
     api_base: str,
@@ -466,7 +481,7 @@ async def _call_chat_completion(
     user_prompt: str,
     timeout: float = 90.0,
 ) -> dict[str, Any]:
-    url = api_base.rstrip("/") + "/chat/completions"
+    url = _resolve_chat_completions_url(api_base)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -478,7 +493,10 @@ async def _call_chat_completion(
             {"role": "user", "content": user_prompt},
         ],
     }
-    if any(k in api_base.lower() for k in ("deepseek.com", "openai.com", "dashscope.aliyuncs.com")):
+    if any(
+        k in api_base.lower()
+        for k in ("deepseek.com", "openai.com", "dashscope.aliyuncs.com", "generativelanguage.googleapis.com")
+    ):
         body["response_format"] = {"type": "json_object"}
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(url, headers=headers, json=body)
@@ -830,7 +848,7 @@ async def _call_chat_text(
     max_tokens: int = CUSTOM_SUMMARY_MAX_OUTPUT_TOKENS,
     timeout: float = 120.0,
 ) -> str:
-    url = api_base.rstrip("/") + "/chat/completions"
+    url = _resolve_chat_completions_url(api_base)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

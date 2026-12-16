@@ -62,6 +62,14 @@ describe("studio.html profession & custom summary surfaces", () => {
     expect(css).toContain('.analysis-panel[data-pane="custom"] #analysisContent');
   });
 
+  it("exposes Google AI Studio preset in ASR and AI settings", () => {
+    expect(html).toContain('id="asrPresetsRow"');
+    expect(html).toContain(
+      'data-base="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"'
+    );
+    expect(html).toContain('data-base="https://generativelanguage.googleapis.com/v1beta/openai"');
+  });
+
   it("element ids stay unique", () => {
     const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g)).map((m) => m[1]);
     const dupes = ids.filter((id, i) => ids.indexOf(id) !== i);

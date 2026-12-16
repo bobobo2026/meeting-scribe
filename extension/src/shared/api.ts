@@ -1,5 +1,12 @@
 import { computeSpeakerStats, suppressBrowserEcho, mergeDualTrackSegments } from "./merger";
 import {
+  buildMultimodalAsrPrompt,
+  buildTailContextHint,
+  parseLlmAsrSegments,
+  resolveChatCompletionsUrl,
+  resolveRemoteAsrTarget,
+} from "./cloudAsr";
+import {
   buildCustomSummaryPayload,
   buildCustomSummaryUserPrompt,
   buildTranscriptText,
@@ -286,32 +293,165 @@ async function processViaLocalEngine(
   >;
 }
 
+async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+async function formatCloudAsrHttpError(
+  resp: Response,
+  protocol: "gemini_native" | "chat_audio" | "whisper_audio",
+  model: string
+): Promise<string> {
+  const raw = await resp.text();
+  let detail = raw.slice(0, 240);
+  try {
+    const parsed = JSON.parse(raw) as
+      | { error?: { message?: string } | string; detail?: string }
+      | Array<{ error?: { message?: string } }>;
+    if (Array.isArray(parsed) && parsed[0]?.error?.message) {
+      detail = parsed[0].error.message;
+    } else if (!Array.isArray(parsed)) {
+      if (typeof parsed?.error === "string") detail = parsed.error;
+      else if (parsed?.error?.message) detail = parsed.error.message;
+      else if (parsed?.detail) detail = parsed.detail;
+    }
+  } catch {
+    // keep raw snippet
+  }
+  const label = protocol === "whisper_audio" ? "云端语音转写" : "Google AI Studio / 云端多模态转写";
+  if (resp.status === 401 || resp.status === 403) {
+    return `${label}失败 (HTTP ${resp.status})：请检查 API Key 及项目权限/赠金状态。${detail}`;
+  }
+  if (resp.status === 404) {
+    return `${label}失败 (HTTP 404)：请检查接口地址与模型名「${model}」是否存在（例如 gemini-2.5-flash）。${detail}`;
+  }
+  if (resp.status === 429) {
+    return `${label}失败 (HTTP 429)：请求频率或额度超限，请稍后重试。${detail}`;
+  }
+  return `${label}失败 (HTTP ${resp.status})：${detail}`;
+}
+
 async function callCloudAsrOnWav(
   wavBlob: Blob,
   offsetSec: number,
+  chunkDurationSec: number,
   speaker: string,
   source: "mic" | "remote",
-  settings: AppSettings
+  settings: AppSettings,
+  contextHint = ""
 ): Promise<TranscriptSegment[]> {
-  const url = `${settings.cloudAsr.apiBase.replace(/\/$/, "")}/audio/transcriptions`;
+  const target = resolveRemoteAsrTarget(settings.cloudAsr.apiBase, settings.cloudAsr.model);
+  const apiKey = settings.cloudAsr.apiKey.trim();
+  const safeDur = Math.max(0.5, chunkDurationSec || 5);
+
+  if (target.protocol === "chat_audio" || target.protocol === "gemini_native") {
+    const b64 = await blobToBase64(wavBlob);
+    const prompt = buildMultimodalAsrPrompt(settings.language || "zh", safeDur, contextHint);
+    let rawContent: unknown = "";
+
+    if (target.protocol === "chat_audio") {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const body: Record<string, unknown> = {
+        model: target.model,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: prompt },
+              {
+                type: "input_audio",
+                input_audio: { data: b64, format: "wav" },
+              },
+            ],
+          },
+        ],
+      };
+      let resp = await fetch(target.url, { method: "POST", headers, body: JSON.stringify(body) });
+      if (resp.status === 400 && "response_format" in body) {
+        delete body.response_format;
+        resp = await fetch(target.url, { method: "POST", headers, body: JSON.stringify(body) });
+      }
+      if (!resp.ok) {
+        throw new Error(await formatCloudAsrHttpError(resp, target.protocol, target.model));
+      }
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: unknown } }>;
+      };
+      rawContent = data.choices?.[0]?.message?.content ?? "";
+    } else {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (apiKey && !target.url.toLowerCase().includes("key=")) {
+        headers["x-goog-api-key"] = apiKey;
+      }
+      const generationConfig: Record<string, unknown> = {
+        temperature: 0,
+        responseMimeType: "application/json",
+      };
+      const body: Record<string, unknown> = {
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: prompt },
+              { inline_data: { mime_type: "audio/wav", data: b64 } },
+            ],
+          },
+        ],
+        generationConfig,
+      };
+      let resp = await fetch(target.url, { method: "POST", headers, body: JSON.stringify(body) });
+      if (resp.status === 400 && "responseMimeType" in generationConfig) {
+        delete generationConfig.responseMimeType;
+        resp = await fetch(target.url, { method: "POST", headers, body: JSON.stringify(body) });
+      }
+      if (!resp.ok) {
+        throw new Error(await formatCloudAsrHttpError(resp, target.protocol, target.model));
+      }
+      const data = (await resp.json()) as {
+        candidates?: Array<{ content?: { parts?: unknown } }>;
+      };
+      rawContent = data.candidates?.[0]?.content?.parts ?? "";
+    }
+
+    const parsed = parseLlmAsrSegments(rawContent, safeDur);
+    return parsed
+      .map((seg, idx) => ({
+        id: `c-${source}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        start: Math.round((offsetSec + seg.start) * 100) / 100,
+        end: Math.round((offsetSec + Math.max(seg.start + 0.2, seg.end)) * 100) / 100,
+        speaker,
+        source,
+        text: seg.text,
+      }))
+      .filter((s) => s.text.length > 0);
+  }
+
   const form = new FormData();
   form.append("file", wavBlob, `${source}.wav`);
-  form.append("model", settings.cloudAsr.model);
+  form.append("model", target.model);
   form.append("response_format", "verbose_json");
   if (settings.language && settings.language !== "auto") {
     form.append("language", settings.language);
   }
 
-  const resp = await fetch(url, {
+  const resp = await fetch(target.url, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${settings.cloudAsr.apiKey}`,
+      Authorization: `Bearer ${apiKey}`,
     },
     body: form,
   });
   if (!resp.ok) {
-    const msg = await resp.text();
-    throw new Error(`云端语音转写失败 (${resp.status}): ${msg}`);
+    throw new Error(await formatCloudAsrHttpError(resp, target.protocol, target.model));
   }
   const data = (await resp.json()) as {
     text?: string;
@@ -337,7 +477,7 @@ async function callCloudAsrOnWav(
     {
       id: `c-${source}-${Math.random().toString(36).slice(2, 8)}`,
       start: offsetSec,
-      end: offsetSec + 5,
+      end: Math.round((offsetSec + safeDur) * 100) / 100,
       speaker,
       source,
       text: fullText,
@@ -396,7 +536,7 @@ async function analyzeViaCloudLlmDirect(
     .map((s) => `[${Math.floor(s.start)}s] ${s.speaker}: ${s.text}`)
     .join("\n")
     .slice(0, 24000);
-  const url = `${settings.llm.apiBase.replace(/\/$/, "")}/chat/completions`;
+  const url = resolveChatCompletionsUrl(settings.llm.apiBase);
   const resp = await fetch(url, {
     method: "POST",
     headers: {
@@ -456,15 +596,17 @@ async function processViaCloudDirect(
   let maxDuration = 0;
 
   if (input.micBlob && input.micBlob.size > 0) {
-    const chunks = await sliceAudioBlobTo16kWavChunks(input.micBlob);
+    const chunks = await sliceAudioBlobTo16kWavChunks(input.micBlob, 120);
     for (const c of chunks) {
       maxDuration = Math.max(maxDuration, c.offsetSec + c.durationSec);
       const segs = await callCloudAsrOnWav(
         c.wavBlob,
         c.offsetSec,
+        c.durationSec,
         input.settings.myName || "我",
         "mic",
-        input.settings
+        input.settings,
+        buildTailContextHint(micSegs)
       );
       micSegs.push(...segs);
     }
@@ -472,15 +614,17 @@ async function processViaCloudDirect(
 
   const targetRemote = input.remoteBlob || input.singleBlob;
   if (targetRemote && targetRemote.size > 0) {
-    const chunks = await sliceAudioBlobTo16kWavChunks(targetRemote);
+    const chunks = await sliceAudioBlobTo16kWavChunks(targetRemote, 120);
     for (const c of chunks) {
       maxDuration = Math.max(maxDuration, c.offsetSec + c.durationSec);
       const segs = await callCloudAsrOnWav(
         c.wavBlob,
         c.offsetSec,
+        c.durationSec,
         "腾讯会议参会人",
         "remote",
-        input.settings
+        input.settings,
+        buildTailContextHint(remoteSegs)
       );
       remoteSegs.push(...segs);
     }
@@ -622,7 +766,7 @@ async function customSummaryViaUserLlm(
   settings: AppSettings
 ): Promise<CustomSummaryResult> {
   const payload = buildCustomSummaryPayload(meeting);
-  const url = `${settings.llm.apiBase.replace(/\/$/, "")}/chat/completions`;
+  const url = resolveChatCompletionsUrl(settings.llm.apiBase);
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (settings.llm.apiKey.trim()) headers.Authorization = `Bearer ${settings.llm.apiKey.trim()}`;
   const resp = await fetchWithTimeout(
@@ -1021,6 +1165,9 @@ export async function transcribeLiveNativeBatch(params: {
   language?: string;
   myName?: string;
   isFinal?: boolean;
+  asrConfig?: { mode: "cloud"; apiBase: string; apiKey: string; model: string } | null;
+  micContext?: string;
+  remoteContext?: string;
 }): Promise<LiveNativeBatchResult | null> {
   try {
     const resp = await fetch(`${params.serverUrl.replace(/\/$/, "")}/api/transcribe-live-native-batch`, {
@@ -1034,6 +1181,9 @@ export async function transcribeLiveNativeBatch(params: {
         language: params.language || "zh",
         myName: params.myName || "我",
         isFinal: Boolean(params.isFinal),
+        ...(params.asrConfig ? { asrConfig: params.asrConfig } : {}),
+        ...(params.micContext ? { micContext: params.micContext } : {}),
+        ...(params.remoteContext ? { remoteContext: params.remoteContext } : {}),
       }),
     });
     if (!resp.ok) return null;

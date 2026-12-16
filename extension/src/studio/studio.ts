@@ -447,9 +447,14 @@ async function refreshEngineStatus(): Promise<void> {
       : cloudHealth?.llmConfigured
       ? ` · 云端 ${cloudHealth.llmModel || "DeepSeek"} 纪要就绪`
       : "";
-    pill.textContent = health.localModelCached
-      ? `本地 Whisper 就绪${llmTag} · 声纹 ${health.voiceprintsCount}`
-      : `本地引擎在线（待下模型${llmTag}）`;
+    if (settings.engineMode === "cloud" && settings.cloudAsr.apiKey.trim()) {
+      const modelTag = settings.cloudAsr.model.trim() || "云端模型";
+      pill.textContent = `云端识别 (${modelTag})${llmTag} · 声纹 ${health.voiceprintsCount}`;
+    } else {
+      pill.textContent = health.localModelCached
+        ? `本地 Whisper 就绪${llmTag} · 声纹 ${health.voiceprintsCount}`
+        : `本地引擎在线（待下模型${llmTag}）`;
+    }
     pill.className = "pill ok";
   } else if (isNativeMacApp()) {
     const cloudTag = cloudHealth?.llmConfigured ? " · 云端纪要就绪" : "";
@@ -1215,6 +1220,17 @@ function startNativeLivePolling(sessionId: string): void {
     if (nativeLatestElapsedSec - minCursor < 10) return;
 
     const job = (async () => {
+      const activeAsrConfig =
+        settings.engineMode === "cloud" && settings.cloudAsr.apiKey.trim()
+          ? { mode: "cloud" as const, ...settings.cloudAsr }
+          : null;
+      const tailCtx = (segs: TranscriptSegment[]): string =>
+        segs
+          .slice(-5)
+          .map((s) => s.text.trim())
+          .filter(Boolean)
+          .join(" ")
+          .slice(-200);
       const res = await transcribeLiveNativeBatch({
         serverUrl: settings.localServerUrl,
         sessionId,
@@ -1224,6 +1240,9 @@ function startNativeLivePolling(sessionId: string): void {
         language: settings.language,
         myName: settings.myName || "我",
         isFinal: false,
+        asrConfig: activeAsrConfig,
+        micContext: activeAsrConfig ? tailCtx(liveMicSegments) : undefined,
+        remoteContext: activeAsrConfig ? tailCtx(liveRemoteSegments) : undefined,
       });
       if (!res || liveAccumSessionId !== sessionId) return;
       liveMicCursorSec = Math.max(liveMicCursorSec, res.micCursorSec);
@@ -3220,11 +3239,15 @@ async function handleSaveSettings(): Promise<void> {
       apiKey: ($("cfgLlmKey") as HTMLInputElement).value.trim(),
       model: ($("cfgLlmModel") as HTMLInputElement).value.trim() || "deepseek-chat",
     },
-    cloudAsr: {
-      apiBase: ($("cfgAsrBase") as HTMLInputElement).value.trim(),
-      apiKey: ($("cfgAsrKey") as HTMLInputElement).value.trim(),
-      model: ($("cfgAsrModel") as HTMLInputElement).value.trim() || "FunAudioLLM/SenseVoiceSmall",
-    },
+    cloudAsr: (() => {
+      const apiBase = ($("cfgAsrBase") as HTMLInputElement).value.trim();
+      const apiKey = ($("cfgAsrKey") as HTMLInputElement).value.trim();
+      const fallbackModel = apiBase.toLowerCase().includes("generativelanguage.googleapis.com")
+        ? "gemini-2.5-flash"
+        : "FunAudioLLM/SenseVoiceSmall";
+      const model = ($("cfgAsrModel") as HTMLInputElement).value.trim() || fallbackModel;
+      return { apiBase, apiKey, model };
+    })(),
   };
   await saveSettings(settings);
   telemetry.configure({ enabled: settings.telemetryEnabled !== false });
@@ -4029,6 +4052,17 @@ async function initStudio(): Promise<void> {
       if (base) ($("cfgLlmBase") as HTMLInputElement).value = base;
       if (model) ($("cfgLlmModel") as HTMLInputElement).value = model;
       ($("cfgLlmKey") as HTMLInputElement).focus();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>(".asr-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const base = btn.dataset.base || "";
+      const model = btn.dataset.model || "";
+      if (base) ($("cfgAsrBase") as HTMLInputElement).value = base;
+      if (model) ($("cfgAsrModel") as HTMLInputElement).value = model;
+      ($("cfgEngineMode") as HTMLSelectElement).value = "cloud";
+      ($("cfgAsrKey") as HTMLInputElement).focus();
     });
   });
 

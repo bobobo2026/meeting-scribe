@@ -612,6 +612,7 @@ class LiveNativeRequest(BaseModel):
     startSec: float = 0.0
     endSec: float = 12.0
     language: str = "zh"
+    asrConfig: dict[str, str] | None = None
 
 
 class LiveNativeBatchRequest(BaseModel):
@@ -622,6 +623,9 @@ class LiveNativeBatchRequest(BaseModel):
     language: str = "zh"
     myName: str = "我"
     isFinal: bool = False
+    asrConfig: dict[str, str] | None = None
+    micContext: str = ""
+    remoteContext: str = ""
 
 
 class FinalizeLiveNativeRequest(BaseModel):
@@ -1228,6 +1232,17 @@ def _match_live_voiceprint(
     return matched_name or "腾讯会议参会人"
 
 
+def _should_use_remote_asr(parsed_asr: dict[str, str] | None) -> bool:
+    if not parsed_asr or parsed_asr.get("mode") != "cloud":
+        return False
+    api_key = str(parsed_asr.get("apiKey") or "").strip()
+    if not api_key:
+        return False
+    api_base = str(parsed_asr.get("apiBase") or "").strip()
+    model = str(parsed_asr.get("model") or "").strip().lower()
+    return bool(api_base or model.startswith(("gemini-", "models/gemini-")))
+
+
 async def _transcribe_live_slice_pair(
     *,
     session_dir: Path,
@@ -1237,7 +1252,11 @@ async def _transcribe_live_slice_pair(
     language: str,
     my_name: str,
     is_final: bool,
+    parsed_asr: dict[str, str] | None = None,
+    mic_context: str = "",
+    remote_context: str = "",
 ) -> dict[str, Any]:
+    use_remote_asr = _should_use_remote_asr(parsed_asr)
     mic_path = session_dir / "mic.wav"
     remote_path = session_dir / "remote.wav"
     use_mic = mode in ("dual", "mic_only") and mic_path.is_file()
@@ -1316,7 +1335,17 @@ async def _transcribe_live_slice_pair(
                     echo_muted_sec += muted
             if detect_speech_activity(mic_for_asr, sr=SAMPLE_RATE):
                 mic_wav = write_wav_float32(tmp / "mic_slice.wav", mic_for_asr, sr=SAMPLE_RATE)
-                raw_m_segs = await asyncio.to_thread(transcribe_track_local, mic_wav, language=language)
+                if use_remote_asr and parsed_asr:
+                    raw_m_segs = await transcribe_track_remote(
+                        mic_wav,
+                        api_base=str(parsed_asr.get("apiBase") or ""),
+                        api_key=str(parsed_asr.get("apiKey") or ""),
+                        model=str(parsed_asr.get("model") or "whisper-1"),
+                        language=language,
+                        initial_context=mic_context,
+                    )
+                else:
+                    raw_m_segs = await asyncio.to_thread(transcribe_track_local, mic_wav, language=language)
                 label_me = my_name.strip() or "我"
                 for s in raw_m_segs:
                     mic_out.append(
@@ -1333,7 +1362,17 @@ async def _transcribe_live_slice_pair(
         if remote_slice.size > int(SAMPLE_RATE * 0.2):
             if detect_speech_activity(remote_slice, sr=SAMPLE_RATE):
                 rem_wav = write_wav_float32(tmp / "rem_slice.wav", remote_slice, sr=SAMPLE_RATE)
-                raw_r_segs = await asyncio.to_thread(transcribe_track_local, rem_wav, language=language)
+                if use_remote_asr and parsed_asr:
+                    raw_r_segs = await transcribe_track_remote(
+                        rem_wav,
+                        api_base=str(parsed_asr.get("apiBase") or ""),
+                        api_key=str(parsed_asr.get("apiKey") or ""),
+                        model=str(parsed_asr.get("model") or "whisper-1"),
+                        language=language,
+                        initial_context=remote_context,
+                    )
+                else:
+                    raw_r_segs = await asyncio.to_thread(transcribe_track_local, rem_wav, language=language)
                 for s in raw_r_segs:
                     rel_s = float(s["start"])
                     rel_e = float(s["end"])
@@ -1388,6 +1427,9 @@ async def transcribe_live_native_batch(payload: LiveNativeBatchRequest) -> dict[
         language=payload.language,
         my_name=payload.myName,
         is_final=payload.isFinal,
+        parsed_asr=payload.asrConfig,
+        mic_context=payload.micContext,
+        remote_context=payload.remoteContext,
     )
 
 
@@ -1444,6 +1486,12 @@ async def _execute_finalize_live_native_job(
         )
 
         await _job_wait_or_cancel_async(job_id)
+        mic_tail_ctx = " ".join(
+            str(s.get("text", "")).strip() for s in payload.micSegments[-5:] if str(s.get("text", "")).strip()
+        )[-200:]
+        rem_tail_ctx = " ".join(
+            str(s.get("text", "")).strip() for s in payload.remoteSegments[-5:] if str(s.get("text", "")).strip()
+        )[-200:]
         tail_res = await _transcribe_live_slice_pair(
             session_dir=session_dir,
             mode=payload.mode,
@@ -1452,6 +1500,9 @@ async def _execute_finalize_live_native_job(
             language=payload.language,
             my_name=payload.myName,
             is_final=True,
+            parsed_asr=payload.asrConfig,
+            mic_context=mic_tail_ctx,
+            remote_context=rem_tail_ctx,
         )
         await _job_wait_or_cancel_async(job_id)
 
@@ -1591,7 +1642,7 @@ async def _execute_finalize_live_native_job(
             "audioUrl": f"/api/native-recordings/{payload.sessionId}/audio",
             "fastFinalized": True,
             "telemetryMeta": {
-                "engine": get_runtime_engine_tag(),
+                "engine": "cloud" if _should_use_remote_asr(payload.asrConfig) else get_runtime_engine_tag(),
                 "diarizerModel": diarizer_model_tag,
                 "audioSec": total_dur,
                 "transcribeElapsedSec": transcribe_elapsed_sec,
@@ -1685,7 +1736,16 @@ async def transcribe_live_native(payload: LiveNativeRequest) -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="ms_live_native_", dir=_ensure_tmp_root()) as tmpdir:
         tmp_wav = write_wav_float32(Path(tmpdir) / "slice.wav", samples, sr=SAMPLE_RATE)
-        segs = await asyncio.to_thread(transcribe_track_local, tmp_wav, language=payload.language)
+        if _should_use_remote_asr(payload.asrConfig) and payload.asrConfig:
+            segs = await transcribe_track_remote(
+                tmp_wav,
+                api_base=str(payload.asrConfig.get("apiBase") or ""),
+                api_key=str(payload.asrConfig.get("apiKey") or ""),
+                model=str(payload.asrConfig.get("model") or "whisper-1"),
+                language=payload.language,
+            )
+        else:
+            segs = await asyncio.to_thread(transcribe_track_local, tmp_wav, language=payload.language)
 
     speaker = "我" if payload.source == "mic" else "腾讯会议参会人"
     items = [
@@ -1716,12 +1776,7 @@ async def _run_wav_tracks_pipeline(
     job_id: str | None = None,
 ) -> dict[str, Any]:
     t_pipe_start = time.monotonic()
-    use_remote_asr = bool(
-        parsed_asr
-        and parsed_asr.get("apiBase")
-        and parsed_asr.get("apiKey")
-        and parsed_asr.get("mode") == "cloud"
-    )
+    use_remote_asr = _should_use_remote_asr(parsed_asr)
 
     has_mic = bool(mic_wav and mic_wav.exists())
     has_remote = bool(remote_wav and remote_wav.exists())
@@ -1740,24 +1795,12 @@ async def _run_wav_tracks_pipeline(
             stage=stage,
             stageLabel=stage_label,
             percent=pct_start,
-            detail="正在执行语音活动检测（自动跳过静音段）并转写...",
+            detail=(
+                "正在通过云端模型转写（自动跳过静音段以节省额度）..."
+                if use_remote_asr
+                else "正在执行语音活动检测（自动跳过静音段）并转写..."
+            ),
         )
-        if use_remote_asr and parsed_asr:
-            segs = await transcribe_track_remote(
-                wav_file,
-                api_base=parsed_asr["apiBase"],
-                api_key=parsed_asr["apiKey"],
-                model=parsed_asr.get("model") or "whisper-1",
-                language=language,
-            )
-            _update_job(
-                job_id,
-                percent=pct_end,
-                segmentsFound=base_segments_count + len(segs),
-                latestText=segs[-1]["text"] if segs else "",
-                detail=f"{stage_label}完成（共识别 {len(segs)} 段）",
-            )
-            return segs
 
         def _on_progress(info: dict[str, Any]) -> None:
             total = max(0.1, float(info.get("audioTotalSec", 0.0)))
@@ -1788,6 +1831,26 @@ async def _run_wav_tracks_pipeline(
             )
 
         await _job_wait_or_cancel_async(job_id)
+        if use_remote_asr and parsed_asr:
+            segs = await transcribe_track_remote(
+                wav_file,
+                api_base=str(parsed_asr.get("apiBase") or ""),
+                api_key=str(parsed_asr.get("apiKey") or ""),
+                model=str(parsed_asr.get("model") or "whisper-1"),
+                language=language,
+                progress_cb=_on_progress,
+                control_cb=(lambda: _job_wait_or_cancel_sync(job_id)) if job_id else None,
+            )
+            await _job_wait_or_cancel_async(job_id)
+            _update_job(
+                job_id,
+                percent=pct_end,
+                segmentsFound=base_segments_count + len(segs),
+                latestText=segs[-1]["text"] if segs else "",
+                detail=f"{stage_label}完成（共识别 {len(segs)} 段）",
+            )
+            return segs
+
         segs = await asyncio.to_thread(
             transcribe_track_local,
             wav_file,
